@@ -38,6 +38,8 @@ describe('templateMeta', () => {
     expect(templateMeta('media').label).toBe('Media');
     expect(templateMeta('approval').label).toBe('Approval');
     expect(templateMeta('checklist')).toMatchObject({ icon: 'check-square', label: 'Checklist' });
+    expect(templateMeta('code')).toMatchObject({ icon: 'key-skeleton-alt', label: 'Code' });
+    expect(templateMeta('queue')).toMatchObject({ icon: 'layer-group', label: 'Queue' });
   });
 
   // 'apps' is the unknown-template fallback, so reusing it would make a known

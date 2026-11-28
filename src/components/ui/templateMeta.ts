@@ -41,6 +41,8 @@ const META: Record<string, TemplateMeta> = {
   media: { icon: 'play', label: 'Media' },
   approval: { icon: 'question-circle', label: 'Approval' },
   checklist: { icon: 'check-square', label: 'Checklist' },
+  code: { icon: 'key-skeleton-alt', label: 'Code' },
+  queue: { icon: 'layer-group', label: 'Queue' },
 };
 
 export function templateMeta(template?: string): TemplateMeta {
