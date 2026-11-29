@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.19.0
+
+- The Activities page names a code or a queue Live Activity and shows its icon, for ones sent to your account from the API, the CLI or another integration. The plugin itself does not send either. It needs the PushWard app 1.34.0 on iPhone, iPad and Mac, or 1.8.0 on Android, to show a code or a queue; older apps show them as a plain card with its progress.
+
 ## 0.18.1
 
 - Widget values go out rounded. A gauge that showed 88.42464668357734 on the Widgets page and on your phone now shows 88.42. A value keeps two decimal places and at least three significant digits, so 0.0042 does not turn into 0. A widget that updates on change is pushed only when the rounded number changes. In a stat row, `{{.Value}}` and `{{printf "%v" .Value}}` print the same rounded number, and a large one in full (1234567, not 1.234567e+06); `printf` with a number verb such as `%.1f` still gets the exact reading. A widget's own `label_template` gets the rounded value. Timeline values are rounded the same way, to more places when the timeline's **Decimals** setting asks for more than two.
