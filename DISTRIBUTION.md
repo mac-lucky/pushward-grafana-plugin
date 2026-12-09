@@ -29,9 +29,11 @@ Restart Grafana, then enable the app under **Administration > Plugins > PushWard
 
 > Unsigned plugins do **not** load on **Grafana Cloud**. Cloud users can send alerts through the [relay webhook](https://pushward.app/docs/integrations/relay) with no plugin.
 
-## 2. Official catalog / Commercial signature (not started)
+## 2. Official catalog / Commercial signature (not pursued)
 
-Grafana's [plugin policy](https://grafana.com/legal/plugins/) limits the Community signature to plugins "not affiliated with any commercial endeavor", and PushWard is a commercial service. A catalog listing therefore needs a Commercial signature, which requires a paid Commercial Plugin Subscription. The price is not published: ask integrations@grafana.com.
+Grafana's [plugin policy](https://grafana.com/legal/plugins/) limits the Community signature to plugins "not affiliated with any commercial endeavor", and PushWard is a commercial service. A catalog listing therefore needs a Commercial signature, which requires a paid annual Commercial Plugin Signing agreement with Grafana Labs.
+
+PushWard does not pursue it. The plugin stays unsigned for self-hosted Grafana (section 1), and Grafana Cloud users send alerts through the [relay webhook](https://pushward.app/docs/integrations/relay). The steps below are kept for reference in case that changes.
 
 1. Agree the subscription with Grafana Labs.
 2. Register a grafana.com org (the plugin id prefix, `pushward`, must match the org slug).
