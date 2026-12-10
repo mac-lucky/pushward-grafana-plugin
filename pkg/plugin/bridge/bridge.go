@@ -728,7 +728,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 				b.sendAlertNotification(ctx, logger, a, "", slug, alertname, false, b.ackEnabled())
 				// A later webhook whose create worked forgets the key but
 				// tracks the alert, so either one means it still fires.
-				b.endPushIfGone(ctx, logger, alertname, slug, false, func() bool {
+				b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, false, func() bool {
 					_, pushed := b.pushedNoActivity[mapKey]
 					_, tracked := b.active[mapKey]
 					return pushed || tracked
@@ -762,7 +762,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 	if isNew && b.cfg.AlsoNotify && !pushed {
 		defer func() {
 			b.sendAlertNotification(ctx, logger, a, slug, slug, alertname, false, b.ackEnabled())
-			b.cancelAckIfGone(ctx, logger, mapKey, alertname, slug, false)
+			b.cancelAckIfGone(ctx, logger, a, mapKey, alertname, slug, false)
 		}()
 	}
 
@@ -908,16 +908,17 @@ func (b *Bridge) storeQuery(mapKey, expr, refID string) (string, string) {
 // resolve can stop its repeats.
 func (b *Bridge) notifyFiring(ctx context.Context, logger *slog.Logger, a alert, mapKey, slug, alertname string) {
 	b.sendAlertNotification(ctx, logger, a, "", slug, alertname, false, b.ackOn())
-	b.cancelAckIfGone(ctx, logger, mapKey, alertname, slug, true)
+	b.cancelAckIfGone(ctx, logger, a, mapKey, alertname, slug, true)
 }
 
-// cancelAckIfGone stops the repeats of the firing push just sent for the
-// alert under mapKey, and with RetractOnResolve takes the push back, when the
-// alert is no longer tracked: a resolve handled while that push was still
-// pending had nothing to cancel yet. notifyOnly says whether the alert has no
-// Live Activity.
-func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, mapKey, alertname, slug string, notifyOnly bool) {
-	b.endPushIfGone(ctx, logger, alertname, slug, notifyOnly, func() bool {
+// cancelAckIfGone ends what the firing push just sent for a, the alert under
+// mapKey, left on the devices when the alert is no longer tracked: a resolve
+// handled while that push was still pending had nothing to end yet, and its
+// resolved push went out first. It stops the repeats, with RetractOnResolve
+// takes the push back, and otherwise adds a resolved row after it (see
+// endPushIfGone). notifyOnly says whether the alert has no Live Activity.
+func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool) {
+	b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, notifyOnly, func() bool {
 		_, ok := b.active[mapKey]
 		return ok
 	})
@@ -925,22 +926,31 @@ func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, mapKe
 
 // endPushIfGone is cancelAckIfGone with isTracked, called under b.mu, saying
 // whether the alert is still there.
-func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, alertname, slug string, notifyOnly bool, isTracked func() bool) {
-	ack, retract := b.ackFor(notifyOnly), b.retractFor(notifyOnly)
-	if !ack && !retract {
+func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool, isTracked func() bool) {
+	ack, retract, rows := b.ackFor(notifyOnly), b.retractFor(notifyOnly), b.rowsFor(notifyOnly)
+	if !ack && !retract && !rows {
 		return
 	}
 	b.mu.Lock()
 	tracked := isTracked()
+	_, standing := b.standing[mapKey]
 	if !tracked && retract {
 		b.endedOnce(alertCollapseID(alertname))
 	}
 	b.mu.Unlock()
-	if !tracked {
-		b.cancelAck(ctx, logger, alertname, slug, ack)
-		if retract {
-			b.queueRetract(logger, alertname, slug)
-		}
+	if tracked {
+		return
+	}
+	b.cancelAck(ctx, logger, alertname, slug, ack)
+	if retract {
+		b.queueRetract(logger, alertname, slug)
+	}
+	if rows && !standing {
+		// The push is the newest under its key, after the resolved push, so
+		// the apps would count the alert as firing. A push left standing (End,
+		// the stale sweep) is no such case: its alert has not resolved, and
+		// the resolve that comes answers it.
+		b.sendResolvedRow(ctx, logger, namedAlert(a.Labels["alertname"], identityOf(a)), alertname)
 	}
 }
 

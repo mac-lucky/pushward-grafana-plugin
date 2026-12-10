@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -666,6 +667,65 @@ func TestOwnRow(t *testing.T) {
 	}
 	if g := b.guessed["s"]; g == nil || g.made {
 		t.Errorf("entry %+v, want one that is no guess", g)
+	}
+}
+
+// A resolve handled while the firing push is still pending (another webhook,
+// while the Live Activity calls run) sends its resolved push first, and the
+// firing push lands after it, the newest under its key. A resolved row under
+// the same identity follows it, so the apps do not count the alert as firing.
+func TestResolvedRowAfterOvertakenFiringPush(t *testing.T) {
+	ctx := context.Background()
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		refuse bool // PushWard refuses the Live Activity, so the push goes out without one
+	}{
+		{"Live Activity", alsoNotify, false},
+		{"Live Activity refused", alsoNotify, true},
+		{"no Live Activity", notifyOnly, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				b      *Bridge
+				mu     sync.Mutex
+				notifs []map[string]any
+				once   sync.Once
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if r.URL.Path == "/notifications" {
+					// The firing push gets here only after the resolve's
+					// webhook went through.
+					if s, _ := body["body"].(string); !strings.HasPrefix(s, "Resolved · ") {
+						once.Do(func() { b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil) })
+					}
+					mu.Lock()
+					notifs = append(notifs, body)
+					mu.Unlock()
+				}
+				if tc.refuse && r.URL.Path == "/activities" {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(srv.Close)
+			b = newTestBridge(t, srv.URL, nil, tc.cfg)
+
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(notifs) < 2 || notifs[0]["body"] != "Resolved · CPU back to normal on node-1" {
+				t.Fatalf("want the resolved push ahead of the firing push, got %v", notifs)
+			}
+			if firing := stillFiring(notifs); len(firing) != 0 {
+				t.Errorf("the apps count %v as firing\nnotifications: %v", firing, notifs)
+			}
+		})
 	}
 }
 
