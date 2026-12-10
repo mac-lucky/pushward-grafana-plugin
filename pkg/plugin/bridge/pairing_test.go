@@ -571,10 +571,11 @@ func TestResolvedRowsGoLast(t *testing.T) {
 // A row still goes out ahead of a firing push later in its webhook that the
 // apps file under the same alert and instance: after it, the row would be
 // the newer of the two and the apps would stop counting the alert as firing.
+// Each case reaches the firing push another way.
 func TestResolvedRowAheadOfFiringPushUnderItsKey(t *testing.T) {
 	ctx := context.Background()
-	s := newStubServer(t)
-	cfg := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
 	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	// Two series of one alert on one node, two disks say: one instance key.
 	disk := func(mount, fp string) alert {
@@ -583,28 +584,49 @@ func TestResolvedRowAheadOfFiringPushUnderItsKey(t *testing.T) {
 		a.StartsAt = old
 		return a
 	}
-	root, data := disk("/", "fpA"), disk("/data", "fpB")
-	newTestBridge(t, s.URL, nil, cfg).handleAlerts(ctx, []alert{root})
-	b := newTestBridge(t, s.URL, nil, cfg)
-	b.started = time.Now()
-	resolved := root
-	resolved.Status = alertStatusResolved
 
-	b.handleAlerts(ctx, []alert{resolved, data})
+	cases := []struct {
+		name string
+		cfg  Config
+		// refuse answers every create of a Live Activity with a 422.
+		refuse bool
+	}{
+		{"push after the Live Activity calls", alsoNotify, false},
+		{"push after a refused Live Activity", alsoNotify, true},
+		{"push of an alert without a Live Activity", notifyOnly, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStubServerFunc(t, func(path string) int {
+				if tc.refuse && path == "/activities" {
+					return http.StatusUnprocessableEntity
+				}
+				return http.StatusOK
+			})
+			root, data := disk("/", "fpA"), disk("/data", "fpB")
+			newTestBridge(t, s.URL, nil, tc.cfg).handleAlerts(ctx, []alert{root})
+			b := newTestBridge(t, s.URL, nil, tc.cfg)
+			b.started = time.Now()
+			resolved := root
+			resolved.Status = alertStatusResolved
 
-	var notifs []map[string]any
-	var rows int
-	for _, r := range s.notifications() {
-		notifs = append(notifs, r.body)
-		if r.body["push"] == false {
-			rows++
-		}
-	}
-	if rows != 1 {
-		t.Errorf("got %d inbox-only rows, want 1: %v", rows, notifs)
-	}
-	if firing := stillFiring(notifs); len(firing) != 1 || firing[0] != "HighCPU/node-1:9100" {
-		t.Errorf("the apps count %v as firing, want the disk still firing\nnotifications: %v", firing, notifs)
+			b.handleAlerts(ctx, []alert{resolved, data})
+
+			var notifs []map[string]any
+			var rows int
+			for _, r := range s.notifications() {
+				notifs = append(notifs, r.body)
+				if r.body["push"] == false {
+					rows++
+				}
+			}
+			if rows != 1 {
+				t.Errorf("got %d inbox-only rows, want 1: %v", rows, notifs)
+			}
+			if firing := stillFiring(notifs); len(firing) != 1 || firing[0] != "HighCPU/node-1:9100" {
+				t.Errorf("the apps count %v as firing, want the disk still firing\nnotifications: %v", firing, notifs)
+			}
+		})
 	}
 }
 
