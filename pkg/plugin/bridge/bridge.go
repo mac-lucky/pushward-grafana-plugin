@@ -33,11 +33,6 @@ const (
 	resolvedIcon       = "checkmark.circle.fill"
 
 	activeAlertCap = 500 // max concurrent tracked alerts; new entries are dropped when full
-	// guessAnswerCap bounds the instances answered under one slug (see
-	// guess), and with them the resolved rows: each is a notification on the
-	// account's quota.
-	guessAnswerCap = 32
-
 	// Live Activity priorities for the severity label's ends, used when
 	// Config.PriorityFromSeverity is on. A warning, an unknown severity and an
 	// alert without the label keep the configured priority; PushWard evicts
@@ -197,7 +192,7 @@ type Config struct {
 	// device of the account (its collapse id) instead of sending the resolved
 	// push, which goes out only when the retract reaches no device. The paths
 	// that end an alert without a resolved push retract it too. The pushes
-	// then leave the alert name out of their metadata (sendAlertNotification).
+	// then leave the alert name out of their metadata (alertPush).
 	RetractOnResolve bool
 	// E2EKey seals the title, subtitle and body of the AlsoNotify pushes,
 	// which then go without their metadata. E2EKeyError is set instead when a
@@ -242,39 +237,23 @@ type Bridge struct {
 	// A firing alert tracked under the slug again forgets it. At most
 	// activeAlertCap; the oldest goes first.
 	endedSlugs map[string]time.Time
-	// pushedNoActivity holds, with when and the push's identity, the keys of
-	// alerts whose firing AlsoNotify push went out without a Live Activity
-	// because PushWard refused to create one. The next webhook still tries the
-	// activity; one that gets it sends no second push, and one that fails
-	// again renews the time. A resolve forgets the key, and so does the stale
-	// sweep once no try failed for that long, moving it to standing. At most
-	// activeAlertCap; the oldest goes first.
+	// pushedNoActivity, standing and answered pair an alert's pushes in the
+	// apps (see pairing.go); each holds at most activeAlertCap entries, the
+	// oldest going first.
+	//
+	// pushedNoActivity: alerts whose firing AlsoNotify push went out without a
+	// Live Activity because PushWard refused to create one. The next webhook
+	// still tries the activity; one that gets it sends no second push, and
+	// one that fails again renews the time. A resolve forgets the key, and the
+	// stale sweep moves it to standing once no try failed for that long.
 	pushedNoActivity map[string]firingPush
-	// standing holds, with when and the push's identity, the keys of alerts
-	// whose firing push this instance left on the devices when it stopped
-	// tracking them without a resolved push: End, the stale sweep, and an
-	// untracked resolve that leaves the alert alone because it fires again in
-	// the same payload. Their next untracked resolve answers that push under
-	// its identity, and the next firing alert tracked under the key takes the
-	// identity over, so the apps file every push of the alert under the
-	// instance the first one named. At most activeAlertCap; the oldest goes
-	// first.
+	// standing: alerts whose firing push this instance left on the devices
+	// untracked, with no resolved push: End, the stale sweep, and an untracked
+	// resolve that leaves the alert to the same payload firing it again.
 	standing map[string]firingPush
-	// guessed holds, per slug, the instances answered with a resolved push or
-	// row of an alert whose firing push may have named an instance this
-	// instance does not know. It is a guess (guess.made) when an untracked
-	// resolve sent the resolved push without knowing which instance the
-	// firing push named, as after a restart: it went under the resolving
-	// instance's own identity. End on an activity this instance does not
-	// track makes one too. The untracked resolve of each other instance under
-	// the slug then adds a resolved row to the inbox, without a push, under
-	// its own (sendResolvedRow), so the instance the firing push named gets
-	// one. An instance that fired before this instance of the plugin started
-	// gets that row whenever it resolves, tracked or not (ownRow, guessRow):
-	// an earlier one may have pushed under it. A firing alert tracked under
-	// the slug again forgets the entry. At most activeAlertCap; the oldest
-	// goes first.
-	guessed  map[string]*guess
+	// answered: per slug, the instances answered since this instance lost
+	// track of the alert's firing push.
+	answered map[string]*answers
 	retracts chan retractJob // see queueRetract
 	// webhookSlots bounds the webhooks processed at once and webhookQueue
 	// those taken, running or waiting (see ProcessWebhook).
@@ -321,9 +300,9 @@ type alertState struct {
 	// resolved pushes (Config.ActivityMode, LabelActivity). The first instance
 	// decides it for the whole alert name; slug is then just its push tag.
 	notifyOnly bool
-	// pushedAs is the identity of the alert's firing push: the first
-	// instance's, or with a create that failed earlier, the one that went out
-	// then. Every resolved push of the alert carries it (alertMetadata).
+	// pushedAs is the identity of the alert's firing push (see pairing.go):
+	// the first instance's, the one a standing push went out with, or with a
+	// create that failed earlier, the one that went out then.
 	pushedAs *pushIdentity
 	// priority is what the activity was created with or last raised to. It
 	// only goes up while the alert is tracked.
@@ -340,23 +319,6 @@ type alertState struct {
 	// (expr ""), so its timeline keeps filling while it fires. An instance's
 	// webhook replaces its entry, its resolve deletes it.
 	repeat map[string]repeatSample
-}
-
-// firingPush is an entry of Bridge.pushedNoActivity or Bridge.standing: when
-// it was recorded, and the identity the alert's firing push went out with.
-type firingPush struct {
-	at time.Time
-	as *pushIdentity
-}
-
-// guess is an entry of Bridge.guessed: when it was made, whether it stands
-// for a guess (made), and the instances (pushIdentity.key) answered under the
-// slug since with a resolved push or row. At most guessAnswerCap of them
-// (see answer).
-type guess struct {
-	at       time.Time
-	made     bool
-	answered map[string]struct{}
 }
 
 // repeatSample is one instance's latest webhook values and when they came.
@@ -419,7 +381,7 @@ func NewBridge(
 		endedSlugs:       make(map[string]time.Time),
 		pushedNoActivity: make(map[string]firingPush),
 		standing:         make(map[string]firingPush),
-		guessed:          make(map[string]*guess),
+		answered:         make(map[string]*answers),
 		retracts:         make(chan retractJob, retractQueueCap),
 		webhookSlots:     make(chan struct{}, maxConcurrentWebhooks),
 		webhookQueue:     make(chan struct{}, maxConcurrentWebhooks+webhookQueueCap),
@@ -511,18 +473,9 @@ type alert struct {
 	// (alertMetadata).
 	SilenceURL  string `json:"silenceURL"`
 	ValueString string `json:"valueString"`
-	// pushedAs is not in the webhook: a push sets it to the identity the
-	// alert's first firing push went out with (alertMetadata).
+	// pushedAs is not in the webhook: the identity a push about the alert
+	// goes out with, when it is not the alert's own (see pairing.go).
 	pushedAs *pushIdentity
-}
-
-// withIdentity is a for a push about an alert whose firing push went out
-// with id; a itself when id is nil (not known).
-func (a alert) withIdentity(id *pushIdentity) alert {
-	if id != nil {
-		a.pushedAs = id
-	}
-	return a
 }
 
 // ProcessWebhook parses a Grafana alerting webhook payload and processes its
@@ -654,7 +607,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 		}
 		notifyOnly = !b.wantsActivity(a)
 		delete(b.endedSlugs, slug)
-		delete(b.guessed, slug)
+		delete(b.answered, slug)
 		if p, ok := b.standing[mapKey]; ok {
 			// A firing push of the alert still stands: this alert's pushes go
 			// out under its identity, so the resolve answers both.
@@ -1071,9 +1024,10 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		// was, if one was sent.
 		notifyOnly := !b.wantsActivity(a)
 		rows := b.rowsFor(notifyOnly)
-		// The firing push this resolve answers, when this instance knows it:
-		// one sent when the create failed, or one an end left standing.
-		// Without it, this instance's identity is the best guess.
+		// The firing push this resolve answers, when the plugin kept its
+		// identity: one sent when the create failed, or one an end left
+		// standing. Without it, the resolving instance's own identity stands
+		// in (see pairing.go).
 		p, known := b.pushedNoActivity[mapKey]
 		delete(b.pushedNoActivity, mapKey)
 		if !known {
@@ -1081,14 +1035,14 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		}
 		if noRetract[id] {
 			// The alert name fires in this payload: left alone, and the
-			// firing alert takes the push over. This instance still gets
-			// the row it may be owed (ownRow, guessRow).
+			// firing alert takes the push over. The resolving instance still
+			// gets the row it may be owed (ownRow, unknownRow).
 			var row bool
 			if known {
 				b.markStanding(mapKey, p.as)
 				row = rows && b.ownRow(slug, a, p.as)
 			} else {
-				row = rows && b.guessRow(slug, a)
+				row = rows && b.unknownRow(slug, a)
 			}
 			b.mu.Unlock()
 			b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
@@ -1100,18 +1054,18 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		delete(b.standing, mapKey)
 		retract := b.retractFor(notifyOnly) && b.endedOnce(id)
 		first := markOnce(b.endedSlugs, slug)
-		// unanswered: a firing push may name this instance (guessRow), and
-		// it has no resolved push or row since. own: the push or row goes
-		// under the firing push's identity, and this instance is owed a row
-		// under its own (ownRow).
+		// unanswered: a firing push may name the resolving instance
+		// (unknownRow), and it has no resolved push or row since. own: the
+		// push or row goes under the firing push's identity, and the
+		// resolving instance is owed a row under its own (ownRow).
 		var unanswered, own bool
 		if known {
 			own = rows && b.ownRow(slug, a, p.as)
 		} else {
 			if first {
-				b.markGuessed(slug)
+				b.markUnknown(slug)
 			}
-			unanswered = b.guessRow(slug, a)
+			unanswered = b.unknownRow(slug, a)
 		}
 		b.mu.Unlock()
 		b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
@@ -1132,8 +1086,8 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		case known || unanswered:
 			// Ended already, by End or by the resolve of another instance:
 			// the user heard of the end, the apps still need the row, under
-			// the firing push's identity or, with none known, under this
-			// instance's, which a firing push may name.
+			// the firing push's identity or, with none kept, under the
+			// resolving instance's, which a firing push may name.
 			b.sendResolvedRow(ctx, logger, answer, alertname)
 		}
 		if own {
@@ -1513,7 +1467,7 @@ func (b *Bridge) buildContent(a alert, severity string, values map[string]float6
 // zero-value Config still alerts. The relay pushes per webhook, the plugin
 // once per alert name when it starts firing and once when its last instance
 // resolves, so a push's metadata names the instance and fingerprint the
-// alert's first firing push did (a.pushedAs), and sendAlertNotification
+// alert's first firing push did (a.pushedAs), and alertPush
 // leaves the alert name out with Retract on resolve. The CollapseID keys per
 // alertname so a firing push is replaced by its resolved push rather than
 // stacking.
@@ -2035,110 +1989,6 @@ func markOnce(m map[string]time.Time, key string) bool {
 	return true
 }
 
-// markPushedNoActivity records in pushedNoActivity that the firing push of a,
-// under key, went out without a Live Activity, and reports whether that is
-// news. When it went out already, only the time is renewed: the identity
-// stays the one of the push the devices got. The caller holds b.mu.
-func (b *Bridge) markPushedNoActivity(key string, a alert) bool {
-	if p, ok := b.pushedNoActivity[key]; ok {
-		p.at = time.Now()
-		b.pushedNoActivity[key] = p
-		return false
-	}
-	makeRoom(b.pushedNoActivity, func(p firingPush) time.Time { return p.at })
-	b.pushedNoActivity[key] = firingPush{at: time.Now(), as: identityOf(a)}
-	return true
-}
-
-// markStanding records in standing that the firing push of the alert under
-// key, which went out with identity as, still stands on the devices with
-// nothing tracking it. The caller holds b.mu.
-func (b *Bridge) markStanding(key string, as *pushIdentity) {
-	if _, ok := b.standing[key]; !ok {
-		makeRoom(b.standing, func(p firingPush) time.Time { return p.at })
-	}
-	b.standing[key] = firingPush{at: time.Now(), as: as}
-}
-
-// markGuessed records in guessed that the identity of the firing push of the
-// alert under slug is not known, forgetting the instances answered under an
-// earlier guess. The caller holds b.mu.
-func (b *Bridge) markGuessed(slug string) {
-	if _, ok := b.guessed[slug]; !ok {
-		makeRoom(b.guessed, func(g *guess) time.Time { return g.at })
-	}
-	b.guessed[slug] = &guess{at: time.Now(), made: true, answered: make(map[string]struct{}, 1)}
-}
-
-// keepGuess returns the entry of guessed under slug, adding one that is no
-// guess (not made) when there is none. The caller holds b.mu.
-func (b *Bridge) keepGuess(slug string) *guess {
-	g := b.guessed[slug]
-	if g == nil {
-		makeRoom(b.guessed, func(g *guess) time.Time { return g.at })
-		g = &guess{at: time.Now(), answered: make(map[string]struct{}, 1)}
-		b.guessed[slug] = g
-	}
-	return g
-}
-
-// answerGuess reports whether the resolve of the instance id under slug is
-// its first since the guess under slug, and records it. False when no guess
-// was made under slug, or past its cap (see answer). The caller holds b.mu.
-func (b *Bridge) answerGuess(slug string, id *pushIdentity) bool {
-	g := b.guessed[slug]
-	return g != nil && g.made && g.answer(id.key())
-}
-
-// answer records the instance key as answered and reports whether that is
-// news. Past guessAnswerCap instances it records none and answers false, so
-// the rows of one slug stop there.
-func (g *guess) answer(key string) bool {
-	if _, ok := g.answered[key]; ok || len(g.answered) >= guessAnswerCap {
-		return false
-	}
-	g.answered[key] = struct{}{}
-	return true
-}
-
-// firedBefore reports whether a started firing, by its startsAt, before this
-// instance of the plugin did: an earlier one (before a settings save, a
-// Grafana restart or an upgrade) may have sent its firing push under a's
-// identity, which this one cannot know. A start time that does not parse
-// says no.
-func (b *Bridge) firedBefore(a alert) bool {
-	t, err := time.Parse(time.RFC3339Nano, a.StartsAt)
-	return err == nil && t.Before(b.started)
-}
-
-// guessRow reports whether the resolve of a, untracked with no firing push
-// this instance knows of, adds a resolved row under a's own identity, and
-// records it: a guess stands under slug, or a fired before this instance
-// started, and the key of a is not answered yet. The caller holds b.mu.
-func (b *Bridge) guessRow(slug string, a alert) bool {
-	if b.firedBefore(a) {
-		return b.keepGuess(slug).answer(identityOf(a).key())
-	}
-	return b.answerGuess(slug, identityOf(a))
-}
-
-// ownRow reports whether the resolve of a, whose resolved push or row goes
-// under as (the identity of a firing push this instance knows of), owes a
-// resolved row under a's own identity too, and records it: a fired before
-// this instance started, so an earlier instance may have pushed under it,
-// and nothing this instance sent under the slug answered its key yet. The
-// key of as counts as answered. The caller holds b.mu.
-func (b *Bridge) ownRow(slug string, a alert, as *pushIdentity) bool {
-	if !b.firedBefore(a) {
-		return false
-	}
-	g := b.keepGuess(slug)
-	if as != nil {
-		g.answer(as.key())
-	}
-	return g.answer(identityOf(a).key())
-}
-
 // makeRoom deletes the oldest entry of m, by at, once m holds activeAlertCap.
 func makeRoom[V any](m map[string]V, at func(V) time.Time) {
 	if len(m) < activeAlertCap {
@@ -2255,7 +2105,7 @@ func (b *Bridge) Forget(ctx context.Context, slug string) bool {
 	} else if b.cfg.AlsoNotify {
 		// Not tracked, as after a restart: which instance the push named is
 		// not known, so each one's resolve adds its row.
-		b.markGuessed(slug)
+		b.markUnknown(slug)
 	}
 	b.mu.Unlock()
 	if b.poller != nil {
@@ -2434,8 +2284,8 @@ func (b *Bridge) checkAlertStates(ctx context.Context) {
 			}
 			if b.rowsFor(cur.notifyOnly) && cur.pushedAs != nil {
 				// The resolved push below answers it: Grafana's late resolve
-				// of that instance owes no row (guessRow).
-				b.keepGuess(cur.slug).answer(cur.pushedAs.key())
+				// of that instance owes no row (unknownRow).
+				b.answersOf(cur.slug).add(cur.pushedAs.key())
 			}
 		} else {
 			stillActive = false

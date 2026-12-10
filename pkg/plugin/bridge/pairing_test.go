@@ -456,7 +456,7 @@ func TestResolvedPushPairsAfterRestartInGroupedWebhooks(t *testing.T) {
 }
 
 // After a restart, every instance of a big alert resolving at once adds at
-// most guessAnswerCap notifications, the resolved push included: each one
+// most answerCap notifications, the resolved push included: each one
 // counts against the account's quota. A row the server throttles is not
 // tried again, so it cannot hold up the alerts after it in the webhook.
 func TestResolvedRowsAfterRestartCapped(t *testing.T) {
@@ -493,8 +493,8 @@ func TestResolvedRowsAfterRestartCapped(t *testing.T) {
 	b.started = time.Now()
 	b.handleAlerts(ctx, resolve)
 
-	if n := rows.Load(); n != guessAnswerCap-1 {
-		t.Errorf("got %d inbox-only rows, want %d next to the resolved push, the throttled one not tried again", n, guessAnswerCap-1)
+	if n := rows.Load(); n != answerCap-1 {
+		t.Errorf("got %d inbox-only rows, want %d next to the resolved push, the throttled one not tried again", n, answerCap-1)
 	}
 }
 
@@ -608,43 +608,44 @@ func TestResolvedRowWithoutPush(t *testing.T) {
 	}
 }
 
-// A guess answers each instance once, by the key the apps file it under, and
-// at most guessAnswerCap of them: past that no instance gets a row, as each
-// one is a notification on the account's quota. A new guess under the slug
-// starts over; no guess, no row, and an entry that is no guess (keepGuess)
-// answers only through ownRow and guessRow.
-func TestAnswerGuess(t *testing.T) {
-	b := &Bridge{guessed: make(map[string]*guess)}
-	if b.answerGuess("s", &pushIdentity{fingerprint: "fp"}) {
-		t.Error("answered under a slug without a guess")
+// With the firing push's identity unknown, each instance is answered once,
+// by the key the apps file it under, and at most answerCap of them: past
+// that no instance gets a row, as each one is a notification on the
+// account's quota. Marking it unknown again starts over; with no entry, or
+// one whose identity is not unknown (answersOf), answerUnknown answers none:
+// such an entry answers only through ownRow and unknownRow.
+func TestAnswerUnknown(t *testing.T) {
+	b := &Bridge{answered: make(map[string]*answers)}
+	if b.answerUnknown("s", &pushIdentity{fingerprint: "fp"}) {
+		t.Error("answered under a slug without an entry")
 	}
-	b.keepGuess("s")
-	if b.answerGuess("s", &pushIdentity{fingerprint: "fp"}) {
-		t.Error("answered under a slug whose entry is no guess")
+	b.answersOf("s")
+	if b.answerUnknown("s", &pushIdentity{fingerprint: "fp"}) {
+		t.Error("answered under a slug whose identity is not unknown")
 	}
-	b.markGuessed("s")
-	for i := range guessAnswerCap {
-		if !b.answerGuess("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
+	b.markUnknown("s")
+	for i := range answerCap {
+		if !b.answerUnknown("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
 			t.Fatalf("instance %d not answered", i)
 		}
 	}
-	for i := guessAnswerCap; i < guessAnswerCap+10; i++ {
-		if b.answerGuess("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
+	for i := answerCap; i < answerCap+10; i++ {
+		if b.answerUnknown("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
 			t.Fatalf("instance %d answered past the cap", i)
 		}
 	}
-	if n := len(b.guessed["s"].answered); n != guessAnswerCap {
-		t.Errorf("guess keeps %d instances, want %d", n, guessAnswerCap)
+	if n := len(b.answered["s"].keys); n != answerCap {
+		t.Errorf("entry keeps %d instances, want %d", n, answerCap)
 	}
 	byLabel := &pushIdentity{labels: map[string]string{"pod": "fp0"}, fingerprint: "other"}
-	b.markGuessed("s")
-	b.answerGuess("s", &pushIdentity{fingerprint: "fp0"})
-	if b.answerGuess("s", byLabel) {
+	b.markUnknown("s")
+	b.answerUnknown("s", &pushIdentity{fingerprint: "fp0"})
+	if b.answerUnknown("s", byLabel) {
 		t.Error("an instance the apps file under fp0 answered twice")
 	}
-	b.markGuessed("s")
-	if !b.answerGuess("s", byLabel) {
-		t.Error("a new guess still remembers the old one's instances")
+	b.markUnknown("s")
+	if !b.answerUnknown("s", byLabel) {
+		t.Error("marked unknown again, the entry still remembers the instances answered before")
 	}
 }
 
@@ -654,7 +655,7 @@ func TestAnswerGuess(t *testing.T) {
 // does not parse, is owed none.
 func TestOwnRow(t *testing.T) {
 	started := time.Now()
-	b := &Bridge{guessed: make(map[string]*guess), started: started}
+	b := &Bridge{answered: make(map[string]*answers), started: started}
 	at := func(node, since string) alert {
 		a := instanceAlert(node, "fp-"+node)
 		a.StartsAt = since
@@ -678,8 +679,8 @@ func TestOwnRow(t *testing.T) {
 	if b.ownRow("s", at("node-4", "not a time"), n1) {
 		t.Error("node-4, with no start time, owed a row")
 	}
-	if g := b.guessed["s"]; g == nil || g.made {
-		t.Errorf("entry %+v, want one that is no guess", g)
+	if e := b.answered["s"]; e == nil || e.unknown {
+		t.Errorf("entry %+v, want one whose identity is not unknown", e)
 	}
 }
 

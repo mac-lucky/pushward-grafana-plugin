@@ -91,7 +91,7 @@ func newPollingBridge(t *testing.T, url string, q MetricsQuerier, resolver Grafa
 		endedSlugs:       make(map[string]time.Time),
 		pushedNoActivity: make(map[string]firingPush),
 		standing:         make(map[string]firingPush),
-		guessed:          make(map[string]*guess),
+		answered:         make(map[string]*answers),
 		capDrops:         syncx.NewDropCounter(100),
 		cfg:              cfg,
 	}

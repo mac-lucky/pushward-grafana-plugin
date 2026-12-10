@@ -26,61 +26,13 @@ const (
 // metaLabels are the labels a push carries, in the order they take entries.
 var metaLabels = []string{"alertname", "severity", "instance", "job", "job_name", "namespace", "cluster", "pod", "container", "service"}
 
-// instanceLabels are the labels the apps tell the instances of one alert
-// apart by, the first one set winning; with none set they go by the
-// fingerprint. The newest push under an alert name and instance decides
-// whether the apps show that instance firing.
-var instanceLabels = []string{"instance", "pod", "job", "job_name", "container", "service", "namespace"}
-
-// pushIdentity is what the apps file an alert push under besides the alert
-// name: the alert's instanceLabels that are set, and its fingerprint.
-type pushIdentity struct {
-	labels      map[string]string
-	fingerprint string
-}
-
-// key is what the apps tell the instance by: the first of its instanceLabels
-// that is set, else its fingerprint.
-func (id *pushIdentity) key() string {
-	for _, k := range instanceLabels {
-		if v := id.labels[k]; v != "" {
-			return v
-		}
-	}
-	return id.fingerprint
-}
-
-// identityOf is the identity a push about a goes out with: a.pushedAs when
-// set, else a's own.
-func identityOf(a alert) *pushIdentity {
-	if a.pushedAs != nil {
-		return a.pushedAs
-	}
-	id := &pushIdentity{fingerprint: a.Fingerprint}
-	for _, k := range instanceLabels {
-		if v := a.Labels[k]; v != "" {
-			if id.labels == nil {
-				id.labels = make(map[string]string, 1)
-			}
-			id.labels[k] = v
-		}
-	}
-	return id
-}
-
 // alertMetadata is the metadata of a push about a, with the entries, values
 // and caps of the PushWard relay's Grafana webhook for a single alert: the
 // labels above, the fingerprint, each annotation as annotation_<name> in name
 // order, starts_at in UTC, silence_url and generator_url (http and https only)
-// and the values. Empty ones are left out, and nil means none.
-//
-// With a.pushedAs set, the instanceLabels and the fingerprint are those
-// instead of a's own. The plugin pushes once per alert name: the firing push
-// is about the instance that fired first, the resolved one about the instance
-// that resolved last, or about nothing but the name when the backstop ends
-// the alert. Under the firing push's identity the apps take the resolved push
-// for the end of the alert the firing push started. A firing push carries an
-// earlier one's identity when that one still stands (Bridge.standing).
+// and the values. Empty ones are left out, and nil means none. With
+// a.pushedAs set, the instanceLabels and the fingerprint are those instead of
+// a's own (see pairing.go).
 func alertMetadata(a alert) map[string]string {
 	labels, fingerprint := a.Labels, a.Fingerprint
 	if id := a.pushedAs; id != nil {

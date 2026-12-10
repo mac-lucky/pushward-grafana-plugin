@@ -98,7 +98,7 @@ func newTestBridge(t *testing.T, url string, resolver GrafanaResolver, cfg Confi
 		endedSlugs:       make(map[string]time.Time),
 		pushedNoActivity: make(map[string]firingPush),
 		standing:         make(map[string]firingPush),
-		guessed:          make(map[string]*guess),
+		answered:         make(map[string]*answers),
 		retracts:         make(chan retractJob, retractQueueCap),
 		webhookSlots:     make(chan struct{}, maxConcurrentWebhooks),
 		webhookQueue:     make(chan struct{}, maxConcurrentWebhooks+webhookQueueCap),
