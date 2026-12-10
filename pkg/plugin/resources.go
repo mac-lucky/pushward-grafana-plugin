@@ -317,30 +317,16 @@ func (a *App) handleTest(w http.ResponseWriter, r *http.Request) {
 		err = a.sendTestTimeline(ctx)
 		msg = "Test timeline Live Activity sent — check your iPhone."
 	default:
-		// No metadata, unlike an alert push. Both ways cost something in the
-		// apps, which pick the list of a source from its newest push. Without
-		// an alert name, the Grafana source goes back to one list by thread
-		// and drops its Firing count until the next alert push. With one, the
-		// apps would count the test as an alert firing for good, since no
-		// resolve ever follows it. The first lasts only until the next alert.
-		req := pushward.SendNotificationRequest{
-			Title:    "PushWard test",
-			Subtitle: "Grafana",
-			Body:     "Your Grafana → PushWard connection works.",
-			ThreadID: "grafana",
-			Source:   "grafana",
-			Level:    firstNonEmpty(a.settings.NotifyLevel, pushward.LevelActive),
-			Push:     pushward.BoolPtr(true),
-		}
-		// Sealed like the alert pushes, so the test also proves the key. A
-		// key that does not parse fails the test instead of sending the
-		// content-free alert the bridge falls back to.
-		sealed, serr := bridge.SealNotification(a.settings.E2EKey, a.settings.E2EError, &req)
-		if serr != nil {
+		// An alert push of a test alert, followed by its resolved row, and
+		// sealed like the alert pushes, so the test also proves the key (see
+		// SendTestNotification).
+		var sealed bool
+		sealed, err = a.bridge.SendTestNotification(ctx)
+		var serr bridge.SealError
+		if errors.As(err, &serr) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "message": serr.Error()})
 			return
 		}
-		err = a.pw.SendNotification(ctx, req)
 		msg = "Test notification sent — check your iPhone."
 		if sealed {
 			msg = "Encrypted test notification sent with Key ID " + a.settings.E2EKey.KID() + ". Check your iPhone."

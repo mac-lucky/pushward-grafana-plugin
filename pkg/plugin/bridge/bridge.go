@@ -1614,15 +1614,7 @@ func (b *Bridge) sendResolved(ctx context.Context, logger *slog.Logger, a alert,
 // when slug (the deep link) is dropped; a firing push sent with ack carries it
 // so the resolve can stop the repeats without any stored state.
 func (b *Bridge) sendAlertNotification(ctx context.Context, logger *slog.Logger, a alert, slug, tag, alertname string, resolved, ack bool) {
-	req := buildAlertNotification(a, slug, alertname, resolved, b.cfg.NotifyLevel)
-	if b.cfg.RetractOnResolve {
-		// A retracted push stays in the apps' history with its firing body,
-		// and no resolved push follows it. With the alert name in its
-		// metadata the apps would show that alert firing for good; without
-		// it they list these pushes by thread, as before they carried
-		// metadata.
-		delete(req.Metadata, "alertname")
-	}
+	req := b.alertPush(a, slug, alertname, resolved)
 
 	if !resolved && ack {
 		req.Acknowledge = &pushward.NotificationAcknowledge{RepeatSeconds: b.cfg.AckRepeat, ExpireSeconds: b.cfg.AckExpire}
@@ -1687,15 +1679,83 @@ func (b *Bridge) sendResolvedRow(ctx context.Context, logger *slog.Logger, a ale
 	if b.cfg.E2EKey != nil || b.cfg.E2EKeyError != "" {
 		return
 	}
-	req := buildAlertNotification(a, "", alertname, true, b.cfg.NotifyLevel)
-	req.Push = pushward.BoolPtr(false)
-	if err := b.noRetryClient.SendNotification(ctx, req); err != nil {
+	if err := b.noRetryClient.SendNotification(ctx, b.resolvedRow(a, alertname)); err != nil {
 		logger.Warn("failed to add the resolved notification to the inbox", "error", err)
 		b.recordError()
 		b.record(alertname, "", "notify", false, err.Error())
 		return
 	}
 	b.record(alertname, "", "notified", true, "inbox only")
+}
+
+// alertPush is the push about a as these settings send it: built by
+// buildAlertNotification at the configured level, and with RetractOnResolve
+// on, without the alert name in its metadata. A retracted push stays in the
+// apps' history with its firing body, and no resolved push follows it. With
+// the alert name the apps would show that alert firing for good; without it
+// they list these pushes by thread, as before they carried metadata.
+func (b *Bridge) alertPush(a alert, slug, alertname string, resolved bool) pushward.SendNotificationRequest {
+	req := buildAlertNotification(a, slug, alertname, resolved, b.cfg.NotifyLevel)
+	if b.cfg.RetractOnResolve {
+		delete(req.Metadata, "alertname")
+	}
+	return req
+}
+
+// resolvedRow is the resolved notification of a as a row the inbox gets
+// without a push to any device.
+func (b *Bridge) resolvedRow(a alert, alertname string) pushward.SendNotificationRequest {
+	req := b.alertPush(a, "", alertname, true)
+	req.Push = pushward.BoolPtr(false)
+	return req
+}
+
+// The test push of the Connect page is about an alert of its own: one name
+// and one fingerprint for every press.
+const (
+	testAlertName   = "PushWard test"
+	testFingerprint = "pushward-test"
+	testSummary     = "Your Grafana → PushWard connection works."
+)
+
+// SealError is SendTestNotification failing to seal its push, which then is
+// not sent.
+type SealError struct{ Err error }
+
+func (e SealError) Error() string { return e.Err.Error() }
+func (e SealError) Unwrap() error { return e.Err }
+
+// SendTestNotification sends the Connect page's test push and reports
+// whether it went sealed; an error is the push's. The push is the firing push
+// of an alert named testAlertName, as these settings send an alert push, so
+// it shows what one looks like. The apps count an alert push as firing until
+// a resolved one of the same alert and instance follows it, and nothing ever
+// resolves a test, so its resolved row follows at once (resolvedRow): the
+// inbox lists it, no device is pushed, and it counts as a second notification
+// on the account's plan. Every press goes under the same identity, so the
+// newest of them is always that resolved row. Sealed, the push carries no
+// metadata, as a sealed alert push, and gets no row: it would file under no
+// alert. Unlike an alert push, the test never falls back to a content-free
+// send: a key that does not seal fails it with a SealError.
+func (b *Bridge) SendTestNotification(ctx context.Context) (sealed bool, err error) {
+	a := alert{
+		Status:      alertStatusFiring,
+		Labels:      map[string]string{"alertname": testAlertName},
+		Annotations: map[string]string{annSummary: testSummary},
+		Fingerprint: testFingerprint,
+	}
+	req := b.alertPush(a, "", testAlertName, false)
+	sealed, err = SealNotification(b.cfg.E2EKey, b.cfg.E2EKeyError, &req)
+	if err != nil {
+		return false, SealError{err}
+	}
+	if err := b.pwClient.SendNotification(ctx, req); err != nil || sealed {
+		return sealed, err
+	}
+	if err := b.pwClient.SendNotification(ctx, b.resolvedRow(a, testAlertName)); err != nil {
+		slog.Warn("failed to add the test's resolved notification to the inbox, the app counts the test as firing until a later one goes through", "error", err)
+	}
+	return false, nil
 }
 
 // send posts req. When the server refuses only its acknowledge, it sends req

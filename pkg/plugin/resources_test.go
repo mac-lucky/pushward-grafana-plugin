@@ -271,6 +271,45 @@ func TestTestNotificationIsSealed(t *testing.T) {
 	}
 }
 
+// Unsealed, the test is an alert push of its own alert and then that alert's
+// resolved notification for the inbox only, under the same alert name and
+// fingerprint, so the app does not count it as firing.
+func TestTestNotificationAddsResolvedRow(t *testing.T) {
+	app, _, sent := newTestAppWith(t, nil, nil)
+	resp := callResourceBody(t, app, http.MethodPost, "test", []byte(`{"kind":"notification"}`))
+	if resp.Status != http.StatusOK {
+		t.Fatalf("test status = %d (%s), want 200", resp.Status, resp.Body)
+	}
+	notifs := sent()
+	if len(notifs) != 2 {
+		t.Fatalf("got %d notifications, want the push and its resolved row: %v", len(notifs), notifs)
+	}
+	type req struct {
+		Title    string            `json:"title"`
+		Body     string            `json:"body"`
+		Push     *bool             `json:"push"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	var push, row req
+	if err := json.Unmarshal([]byte(notifs[0]), &push); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(notifs[1]), &row); err != nil {
+		t.Fatal(err)
+	}
+	if push.Push == nil || !*push.Push || push.Title != "PushWard test" || strings.HasPrefix(push.Body, "Resolved") {
+		t.Errorf("first = %+v, want the firing test push", push)
+	}
+	if row.Push == nil || *row.Push || !strings.HasPrefix(row.Body, "Resolved · ") {
+		t.Errorf("second = %+v, want the resolved row without a push", row)
+	}
+	for _, k := range []string{"alertname", "fingerprint"} {
+		if push.Metadata[k] == "" || row.Metadata[k] != push.Metadata[k] {
+			t.Errorf("metadata %s = %q / %q, want one value on both", k, push.Metadata[k], row.Metadata[k])
+		}
+	}
+}
+
 func TestStatsResource(t *testing.T) {
 	app, _ := newTestApp(t)
 	app.metrics.IncPushesSent()

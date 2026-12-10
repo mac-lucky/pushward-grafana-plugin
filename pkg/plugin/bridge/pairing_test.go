@@ -61,6 +61,19 @@ func stillFiring(notifs []map[string]any) []string {
 	return firing
 }
 
+// alertMode reports whether the apps draw a source whose notifications are
+// notifs, oldest first, by alert, with a firing count: its newest names an
+// alert. Otherwise they list it by thread and count nothing as firing.
+func alertMode(notifs []map[string]any) bool {
+	if len(notifs) == 0 {
+		return false
+	}
+	md, _ := notifs[len(notifs)-1]["metadata"].(map[string]any)
+	_, named := md["alert_name"]
+	_, legacy := md["alertname"]
+	return named || legacy
+}
+
 // instanceAlert is HighCPU firing on node, with the given fingerprint.
 func instanceAlert(node, fp string) alert {
 	return alert{
@@ -724,6 +737,137 @@ func TestResolvedRowAfterOvertakenFiringPush(t *testing.T) {
 			}
 			if firing := stillFiring(notifs); len(firing) != 0 {
 				t.Errorf("the apps count %v as firing\nnotifications: %v", firing, notifs)
+			}
+		})
+	}
+}
+
+// The Connect page's test push is the firing push of an alert of its own,
+// followed at once by its resolved row under the same identity, so the apps
+// never count a test as firing, however often it is pressed and whatever
+// alert pushes come around it. With Retract on resolve it names no alert, as
+// the alert pushes then do not, so it never makes the apps draw the source by
+// alert either. Sealed, it is one push without metadata and no row, as a
+// sealed alert push.
+func TestTestNotificationLeavesNoFiringAlert(t *testing.T) {
+	ctx := context.Background()
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	sealedCfg := alsoNotify
+	sealedCfg.E2EKey = mustKey(t)
+	press := func(t *testing.T, b *Bridge) {
+		t.Helper()
+		sealed, err := b.SendTestNotification(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := b.cfg.E2EKey != nil; sealed != want {
+			t.Fatalf("sealed = %v, want %v", sealed, want)
+		}
+	}
+	fire := func(b *Bridge) { b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil) }
+	resolve := func(b *Bridge) { b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil) }
+
+	cases := []struct {
+		name string
+		cfg  Config
+		// run gets notifs, which reads what the server holds so far.
+		run          func(t *testing.T, b *Bridge, notifs func() []map[string]any)
+		pushes, rows int
+		// byAlert: the apps end up drawing the source by alert. firing: what
+		// they count as firing when they do, here or once another sender's
+		// alert push makes them.
+		byAlert bool
+		firing  []string
+	}{
+		{"pressed once", alsoNotify, func(t *testing.T, b *Bridge, _ func() []map[string]any) {
+			press(t, b)
+		}, 1, 1, true, nil},
+		{"pressed three times", alsoNotify, func(t *testing.T, b *Bridge, _ func() []map[string]any) {
+			press(t, b)
+			press(t, b)
+			press(t, b)
+		}, 3, 3, true, nil},
+		{"pressed, then an alert fires and resolves", alsoNotify, func(t *testing.T, b *Bridge, _ func() []map[string]any) {
+			press(t, b)
+			fire(b)
+			resolve(b)
+		}, 3, 1, true, nil},
+		{"an alert fires, pressed, the alert resolves", alsoNotify, func(t *testing.T, b *Bridge, notifs func() []map[string]any) {
+			fire(b)
+			press(t, b)
+			if firing := stillFiring(notifs()); len(firing) != 1 || firing[0] != "HighCPU/node-1:9100" || !alertMode(notifs()) {
+				t.Errorf("while the alert fires the apps count %v as firing, by alert %v; want only the alert", firing, alertMode(notifs()))
+			}
+			resolve(b)
+		}, 3, 1, true, nil},
+		// The retracted firing push stays in the apps' history: it would
+		// count once another sender draws the source by alert, the test never.
+		{"Retract on resolve, pressed around an alert", retractConfig(), func(t *testing.T, b *Bridge, _ func() []map[string]any) {
+			press(t, b)
+			fire(b)
+			press(t, b)
+			resolve(b)
+			press(t, b)
+		}, 4, 3, false, []string{"/node-1:9100"}},
+		{"sealed, pressed around an alert", sealedCfg, func(t *testing.T, b *Bridge, _ func() []map[string]any) {
+			press(t, b)
+			fire(b)
+			press(t, b)
+			resolve(b)
+			press(t, b)
+		}, 5, 0, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockServer(t, testutil.MockOptions{})
+			b := newTestBridge(t, m.url, nil, tc.cfg)
+			notifs := func() []map[string]any {
+				n, _ := m.requests(t, http.MethodPost, "/notifications")
+				return n
+			}
+
+			tc.run(t, b, notifs)
+
+			all := notifs()
+			var pushes, rows int
+			for _, n := range all {
+				if n["push"] == false {
+					rows++
+				} else {
+					pushes++
+				}
+			}
+			if pushes != tc.pushes || rows != tc.rows {
+				t.Errorf("got %d pushes and %d inbox-only rows, want %d and %d: %v", pushes, rows, tc.pushes, tc.rows, all)
+			}
+			if got := alertMode(all); got != tc.byAlert {
+				t.Errorf("apps draw the source by alert: %v, want %v", got, tc.byAlert)
+			}
+			if tc.cfg.E2EKey != nil {
+				for _, n := range all {
+					if n["metadata"] != nil {
+						t.Errorf("sealed push carries metadata %v", n["metadata"])
+					}
+				}
+				return
+			}
+			if firing := stillFiring(all); strings.Join(firing, ",") != strings.Join(tc.firing, ",") {
+				t.Errorf("the apps count %v as firing, want %v\nnotifications: %v", firing, tc.firing, all)
+			}
+			wantKey := testAlertName + "/" + testFingerprint
+			if tc.cfg.RetractOnResolve {
+				wantKey = "/" + testFingerprint
+			}
+			for _, n := range all {
+				if n["title"] != testAlertName {
+					continue
+				}
+				if key, _ := appAlertKey(n); key != wantKey {
+					t.Errorf("test notification filed under %q, want %q: %v", key, wantKey, n)
+				}
+				if n["thread_id"] != "grafana" || n["source"] != "grafana" {
+					t.Errorf("test notification %v is not under the Grafana source and thread", n)
+				}
 			}
 		})
 	}
