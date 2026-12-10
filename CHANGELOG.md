@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
 
 - Alert pushes now carry the alert's details, the set the PushWard relay sends for a Grafana alert: its name, severity and instance labels, fingerprint, annotations, start time, silence and rule links, and values. The PushWard app uses them to group your Grafana notifications per alert instead of in one group named after whichever alert came last, to mark each one Firing or Resolved and to count the alerts still firing, and the detail gets a Silence button when Grafana sends a silence link. An alert firing on several instances still gets one push when it starts and one when its last instance resolves, and both name the same instance, so the app pairs them.
 - Notifications you got before this version carry no details. Once the first one with details arrives, the app lists them apart from the alerts and counts them as firing alerts, all but the resolved ones of alerts with a `summary` annotation. Delete the old Grafana notifications in the app to clear that count.
