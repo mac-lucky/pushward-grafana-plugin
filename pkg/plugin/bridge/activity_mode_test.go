@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -247,8 +248,11 @@ func TestBackstopResolvesNotifyOnlyAlertWithPush(t *testing.T) {
 	if got, _ := notifs[1]["body"].(string); got != "Resolved · HighCPU" {
 		t.Errorf("resolved body = %q, want Resolved · HighCPU", got)
 	}
-	if got, _ := notifs[1]["metadata"].(map[string]any); len(got) != 1 || got["alertname"] != "HighCPU" {
-		t.Errorf("resolved metadata = %v, want only the alert name the backstop knows", notifs[1]["metadata"])
+	// The name the backstop knows, and the identity of the firing push it
+	// ends, so the apps stop showing that alert firing.
+	want := map[string]any{"alertname": "HighCPU", "instance": "node-1", "fingerprint": "fp1"}
+	if got, _ := notifs[1]["metadata"].(map[string]any); !maps.Equal(got, want) {
+		t.Errorf("resolved metadata = %v, want %v", notifs[1]["metadata"], want)
 	}
 	if n := m.activityCalls(); n != 0 {
 		t.Errorf("got %d /activities calls, want none", n)

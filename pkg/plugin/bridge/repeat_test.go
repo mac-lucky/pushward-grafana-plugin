@@ -89,7 +89,7 @@ func newPollingBridge(t *testing.T, url string, q MetricsQuerier, resolver Grafa
 		grafanaClient:    resolver,
 		active:           make(map[string]*alertState),
 		endedSlugs:       make(map[string]time.Time),
-		pushedNoActivity: make(map[string]time.Time),
+		pushedNoActivity: make(map[string]noActivityPush),
 		capDrops:         syncx.NewDropCounter(100),
 		cfg:              cfg,
 	}

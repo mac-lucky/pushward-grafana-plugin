@@ -192,7 +192,8 @@ type Config struct {
 	// RetractOnResolve takes the push of a resolved alert back from every
 	// device of the account (its collapse id) instead of sending the resolved
 	// push, which goes out only when the retract reaches no device. The paths
-	// that end an alert without a resolved push retract it too.
+	// that end an alert without a resolved push retract it too. The pushes
+	// then leave the alert name out of their metadata (sendAlertNotification).
 	RetractOnResolve bool
 	// E2EKey seals the title, subtitle and body of the AlsoNotify pushes,
 	// which then go without their metadata. E2EKeyError is set instead when a
@@ -229,13 +230,14 @@ type Bridge struct {
 	// push. A firing alert tracked under the slug again forgets it. At most
 	// activeAlertCap; the oldest goes first.
 	endedSlugs map[string]time.Time
-	// pushedNoActivity holds, with when, the keys of alerts whose firing
-	// AlsoNotify push went out without a Live Activity because PushWard
-	// refused to create one. The next webhook still tries the activity; one
-	// that gets it sends no second push, and one that fails again renews the
-	// time. A resolve forgets the key, and so does the stale sweep once no
-	// try failed for that long. At most activeAlertCap; the oldest goes first.
-	pushedNoActivity map[string]time.Time
+	// pushedNoActivity holds, with when and the push's identity, the keys of
+	// alerts whose firing AlsoNotify push went out without a Live Activity
+	// because PushWard refused to create one. The next webhook still tries the
+	// activity; one that gets it sends no second push, and one that fails
+	// again renews the time. A resolve forgets the key, and so does the stale
+	// sweep once no try failed for that long. At most activeAlertCap; the
+	// oldest goes first.
+	pushedNoActivity map[string]noActivityPush
 	retracts         chan retractJob // see queueRetract
 	// webhookSlots bounds the webhooks processed at once and webhookQueue
 	// those taken, running or waiting (see ProcessWebhook).
@@ -282,6 +284,10 @@ type alertState struct {
 	// resolved pushes (Config.ActivityMode, LabelActivity). The first instance
 	// decides it for the whole alert name; slug is then just its push tag.
 	notifyOnly bool
+	// pushedAs is the identity of the alert's firing push: the first
+	// instance's, or with a create that failed earlier, the one that went out
+	// then. Every resolved push of the alert carries it (alertMetadata).
+	pushedAs *pushIdentity
 	// priority is what the activity was created with or last raised to. It
 	// only goes up while the alert is tracked.
 	priority     int
@@ -297,6 +303,13 @@ type alertState struct {
 	// (expr ""), so its timeline keeps filling while it fires. An instance's
 	// webhook replaces its entry, its resolve deletes it.
 	repeat map[string]repeatSample
+}
+
+// noActivityPush is an entry of Bridge.pushedNoActivity: when the create
+// last failed, and the identity the firing push went out with.
+type noActivityPush struct {
+	at time.Time
+	as *pushIdentity
 }
 
 // repeatSample is one instance's latest webhook values and when they came.
@@ -355,7 +368,7 @@ func NewBridge(
 		active:           make(map[string]*alertState),
 		ended:            make(map[string]time.Time),
 		endedSlugs:       make(map[string]time.Time),
-		pushedNoActivity: make(map[string]time.Time),
+		pushedNoActivity: make(map[string]noActivityPush),
 		retracts:         make(chan retractJob, retractQueueCap),
 		webhookSlots:     make(chan struct{}, maxConcurrentWebhooks),
 		webhookQueue:     make(chan struct{}, maxConcurrentWebhooks+webhookQueueCap),
@@ -447,6 +460,18 @@ type alert struct {
 	// (alertMetadata).
 	SilenceURL  string `json:"silenceURL"`
 	ValueString string `json:"valueString"`
+	// pushedAs is not in the webhook: a resolved push sets it to the
+	// identity its alert's firing push went out with (alertMetadata).
+	pushedAs *pushIdentity
+}
+
+// resolvedAs is a for the resolved push of an alert whose firing push went
+// out with id; a itself when id is nil (not known).
+func (a alert) resolvedAs(id *pushIdentity) alert {
+	if id != nil {
+		a.pushedAs = id
+	}
+	return a
 }
 
 // ProcessWebhook parses a Grafana alerting webhook payload and processes its
@@ -582,6 +607,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 			slug: slug, alertname: a.Labels["alertname"], ruleUID: b.ruleUIDFor(a),
 			seriesLabel: seriesLabel, primary: a.Annotations[annPrimarySeries],
 			notifyOnly:   notifyOnly,
+			pushedAs:     identityOf(a),
 			priority:     priority,
 			lastSeen:     time.Now(),
 			fingerprints: map[string]struct{}{a.Fingerprint: {}},
@@ -628,8 +654,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 			delete(b.active, mapKey)
 			push := false
 			if still && b.cfg.AlsoNotify {
-				push = markOnce(b.pushedNoActivity, mapKey)
-				b.pushedNoActivity[mapKey] = time.Now()
+				push = b.markPushedNoActivity(mapKey, a)
 			}
 			b.mu.Unlock()
 			logger.Error("failed to create activity", "error", err)
@@ -649,8 +674,14 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 			return
 		}
 		b.mu.Lock()
-		_, pushed = b.pushedNoActivity[mapKey]
+		var earlier noActivityPush
+		earlier, pushed = b.pushedNoActivity[mapKey]
 		delete(b.pushedNoActivity, mapKey)
+		if state, ok := b.active[mapKey]; ok && pushed {
+			// The push that went out then is the one the resolve ends, and
+			// this webhook may lead with another instance.
+			state.pushedAs = earlier.as
+		}
 		b.mu.Unlock()
 		logger.Info("activity created")
 		b.recordActivityCreated()
@@ -968,6 +999,9 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		notifyOnly := !b.wantsActivity(a)
 		retract := b.retractFor(notifyOnly) && !noRetract[id] && b.endedOnce(id)
 		end := !notifyOnly && !noRetract[id] && markOnce(b.endedSlugs, slug)
+		// A firing push sent when the create failed: the resolved push ends
+		// that one. Without it, this instance's is the best guess.
+		pushedAs := b.pushedNoActivity[mapKey].as
 		delete(b.pushedNoActivity, mapKey)
 		b.mu.Unlock()
 		b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
@@ -975,7 +1009,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			b.queueRetract(logger, alertname, slug)
 		}
 		if end {
-			b.endUntracked(ctx, logger, a, slug, alertname)
+			b.endUntracked(ctx, logger, a.resolvedAs(pushedAs), slug, alertname)
 		}
 		return
 	}
@@ -997,6 +1031,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 	lastValues := state.lastValues
 	primary := state.primary
 	notifyOnly := state.notifyOnly
+	pushedAs := state.pushedAs
 	delete(b.active, mapKey)
 	delete(b.pushedNoActivity, mapKey)
 	if !notifyOnly {
@@ -1013,7 +1048,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 
 	if notifyOnly {
 		if !quiet {
-			b.sendResolved(ctx, logger, a, "", slug, alertname, true, retract)
+			b.sendResolved(ctx, logger, a.resolvedAs(pushedAs), "", slug, alertname, true, retract)
 		}
 		return
 	}
@@ -1068,7 +1103,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		if !ended {
 			linkSlug = ""
 		}
-		b.sendResolved(ctx, logger, a, linkSlug, slug, alertname, false, ended && retract)
+		b.sendResolved(ctx, logger, a.resolvedAs(pushedAs), linkSlug, slug, alertname, false, ended && retract)
 	}
 }
 
@@ -1340,8 +1375,12 @@ func (b *Bridge) buildContent(a alert, severity string, values map[string]float6
 // the apps tell Firing from Resolved; there is no url or image; and level is
 // the configured interruption level (passive/active/critical) for both the
 // firing and resolved pushes, where an empty level defaults to active so a
-// zero-value Config still alerts. The CollapseID keys per alertname so a
-// firing push is replaced by its resolved push rather than stacking.
+// zero-value Config still alerts. The relay pushes per webhook, the plugin
+// once per alert name when it starts firing and once when its last instance
+// resolves, so a resolved push's metadata names the instance and fingerprint
+// its firing push did (a.pushedAs), and sendAlertNotification leaves the
+// alert name out with Retract on resolve. The CollapseID keys per alertname
+// so a firing push is replaced by its resolved push rather than stacking.
 func buildAlertNotification(a alert, slug, alertname string, resolved bool, level string) pushward.SendNotificationRequest {
 	if level == "" {
 		level = pushward.LevelActive
@@ -1440,6 +1479,14 @@ func (b *Bridge) sendResolved(ctx context.Context, logger *slog.Logger, a alert,
 // so the resolve can stop the repeats without any stored state.
 func (b *Bridge) sendAlertNotification(ctx context.Context, logger *slog.Logger, a alert, slug, tag, alertname string, resolved, ack bool) {
 	req := buildAlertNotification(a, slug, alertname, resolved, b.cfg.NotifyLevel)
+	if b.cfg.RetractOnResolve {
+		// A retracted push stays in the apps' history with its firing body,
+		// and no resolved push follows it. With the alert name in its
+		// metadata the apps would show that alert firing for good; without
+		// it they list these pushes by thread, as before they carried
+		// metadata.
+		delete(req.Metadata, "alertname")
+	}
 
 	if !resolved && ack {
 		req.Acknowledge = &pushward.NotificationAcknowledge{RepeatSeconds: b.cfg.AckRepeat, ExpireSeconds: b.cfg.AckExpire}
@@ -1757,17 +1804,38 @@ func markOnce(m map[string]time.Time, key string) bool {
 	if _, ok := m[key]; ok {
 		return false
 	}
-	if len(m) >= activeAlertCap {
-		var oldest string
-		for k, at := range m {
-			if oldest == "" || at.Before(m[oldest]) {
-				oldest = k
-			}
-		}
-		delete(m, oldest)
-	}
+	makeRoom(m, func(at time.Time) time.Time { return at })
 	m[key] = time.Now()
 	return true
+}
+
+// markPushedNoActivity records in pushedNoActivity that the firing push of a,
+// under key, went out without a Live Activity, and reports whether that is
+// news. When it went out already, only the time is renewed: the identity
+// stays the one of the push the devices got. The caller holds b.mu.
+func (b *Bridge) markPushedNoActivity(key string, a alert) bool {
+	if p, ok := b.pushedNoActivity[key]; ok {
+		p.at = time.Now()
+		b.pushedNoActivity[key] = p
+		return false
+	}
+	makeRoom(b.pushedNoActivity, func(p noActivityPush) time.Time { return p.at })
+	b.pushedNoActivity[key] = noActivityPush{at: time.Now(), as: identityOf(a)}
+	return true
+}
+
+// makeRoom deletes the oldest entry of m, by at, once m holds activeAlertCap.
+func makeRoom[V any](m map[string]V, at func(V) time.Time) {
+	if len(m) < activeAlertCap {
+		return
+	}
+	var oldest string
+	for k, v := range m {
+		if oldest == "" || at(v).Before(at(m[oldest])) {
+			oldest = k
+		}
+	}
+	delete(m, oldest)
 }
 
 // SealNotification moves req's title, subtitle and body into an end-to-end
@@ -1946,8 +2014,8 @@ func (b *Bridge) sweepStale(ctx context.Context, maxAge time.Duration) {
 			}
 		}
 	}
-	for key, at := range b.pushedNoActivity {
-		if now.Sub(at) > maxAge {
+	for key, p := range b.pushedNoActivity {
+		if now.Sub(p.at) > maxAge {
 			delete(b.pushedNoActivity, key)
 		}
 	}
@@ -2047,9 +2115,10 @@ func (b *Bridge) checkAlertStates(ctx context.Context) {
 
 		if e.state.notifyOnly {
 			// No activity to end: send the resolved push the missed webhook
-			// would have, with only the alert name to go on.
+			// would have, with only the alert name and its firing push's
+			// identity to go on.
 			logger := slog.With("alertname", e.state.alertname, "slug", e.state.slug)
-			b.sendResolved(ctx, logger, namedAlert(e.state.alertname), "", e.state.slug, e.state.alertname, true, true)
+			b.sendResolved(ctx, logger, namedAlert(e.state.alertname, e.state.pushedAs), "", e.state.slug, e.state.alertname, true, true)
 			continue
 		}
 
@@ -2104,15 +2173,17 @@ func (b *Bridge) endAlertActivity(ctx context.Context, alertname string, state *
 	// and the alert name. Not retracted when the activity is still up, as in
 	// handleResolved.
 	if b.cfg.AlsoNotify {
-		b.sendResolved(ctx, logger, namedAlert(alertname), state.slug, state.slug, alertname, false, ended)
+		b.sendResolved(ctx, logger, namedAlert(alertname, state.pushedAs), state.slug, state.slug, alertname, false, ended)
 	}
 }
 
 // namedAlert is the alert a resolve without a webhook goes on: all the
-// backstop knows of it is its name, which still files its push under the
-// alert in the apps.
-func namedAlert(alertname string) alert {
-	return alert{Status: alertStatusResolved, Labels: map[string]string{"alertname": alertname}}
+// backstop knows of it is its name and the identity its firing push went out
+// with (nil when not known), which its resolved push carries so the apps
+// take it for the end of that alert.
+func namedAlert(alertname string, pushedAs *pushIdentity) alert {
+	a := alert{Status: alertStatusResolved, Labels: map[string]string{"alertname": alertname}}
+	return a.resolvedAs(pushedAs)
 }
 
 // record forwards a delivery outcome to the optional DeliveryLogger.

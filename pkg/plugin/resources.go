@@ -317,9 +317,12 @@ func (a *App) handleTest(w http.ResponseWriter, r *http.Request) {
 		err = a.sendTestTimeline(ctx)
 		msg = "Test timeline Live Activity sent — check your iPhone."
 	default:
-		// No metadata, unlike an alert push: with an alertname the apps
-		// would count the test as an alert firing until a resolve that never
-		// comes.
+		// No metadata, unlike an alert push. Both ways cost something in the
+		// apps, which pick the list of a source from its newest push. Without
+		// an alert name, the Grafana source goes back to one list by thread
+		// and drops its Firing count until the next alert push. With one, the
+		// apps would count the test as an alert firing for good, since no
+		// resolve ever follows it. The first lasts only until the next alert.
 		req := pushward.SendNotificationRequest{
 			Title:    "PushWard test",
 			Subtitle: "Grafana",

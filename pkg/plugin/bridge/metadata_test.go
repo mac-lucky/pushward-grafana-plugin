@@ -57,6 +57,19 @@ func cpuAlertResolved() alert {
 	return a
 }
 
+// node2Resolved is the resolve of HighCPU's second instance, node-2, which
+// fired after node-1 and resolves last.
+func node2Resolved() alert {
+	a := cpuAlertResolved()
+	a.Labels = map[string]string{
+		"alertname": "HighCPU", "severity": "warning", "instance": "node-2:9100",
+		"job": "node", "pod": "exporter-2", "cluster": "eu-1",
+	}
+	a.Annotations = map[string]string{"summary": "CPU back to normal on node-2"}
+	a.Fingerprint = "ffff0000ffff0000"
+	return a
+}
+
 // The metadata of an alert's push, firing and resolved, as the relay's Grafana
 // webhook builds it for the same single alert.
 func TestAlertNotificationMetadata(t *testing.T) {
@@ -188,8 +201,54 @@ func TestAlertNotificationMetadata(t *testing.T) {
 			want: map[string]string{"instance": "node-2", "fingerprint": "fp0"},
 		},
 		{
-			name: "backstop resolve knows only the name", alertname: "HighCPU", resolved: true,
-			a:    namedAlert("HighCPU"),
+			// The firing push went out for node-1. node-2 resolving last
+			// keeps its own severity, cluster, annotations and values, and
+			// takes node-1's instance labels and fingerprint, so the apps
+			// end the alert node-1's push started. node-1 had no pod label,
+			// so node-2's is left out too.
+			name: "resolved by another instance than the one that fired", alertname: "HighCPU", resolved: true,
+			a: node2Resolved().resolvedAs(identityOf(cpuAlert())),
+			want: map[string]string{
+				"alertname":          "HighCPU",
+				"severity":           "warning",
+				"instance":           "node-1:9100",
+				"job":                "node",
+				"namespace":          "monitoring",
+				"cluster":            "eu-1",
+				"fingerprint":        "a1b2c3d4e5f60718",
+				"annotation_summary": "CPU back to normal on node-2",
+				"starts_at":          "2026-12-10T13:03:07.123456789Z",
+				"silence_url":        testSilenceURL,
+				"generator_url":      testGeneratorURL,
+				"values":             "A = 1234567, B = 41.5, C = 0",
+			},
+		},
+		{
+			// The firing push named no instance label: neither does the
+			// resolve, or the apps would file it under node-2 instead of
+			// the fingerprint the firing push went by.
+			name: "resolved, the firing push had no instance label", alertname: "QueueBacklog", resolved: true,
+			a: alert{
+				Status:      alertStatusResolved,
+				Labels:      map[string]string{"alertname": "QueueBacklog", "instance": "node-2"},
+				Fingerprint: "0f0e0d0d",
+			}.resolvedAs(identityOf(alert{Labels: map[string]string{"alertname": "QueueBacklog"}, Fingerprint: "0f0e0d0c"})),
+			want: map[string]string{"alertname": "QueueBacklog", "fingerprint": "0f0e0d0c"},
+		},
+		{
+			name: "backstop resolve, the name and the firing push's identity", alertname: "HighCPU", resolved: true,
+			a: namedAlert("HighCPU", identityOf(cpuAlert())),
+			want: map[string]string{
+				"alertname":   "HighCPU",
+				"instance":    "node-1:9100",
+				"job":         "node",
+				"namespace":   "monitoring",
+				"fingerprint": "a1b2c3d4e5f60718",
+			},
+		},
+		{
+			name: "backstop resolve, firing push not known", alertname: "HighCPU", resolved: true,
+			a:    namedAlert("HighCPU", nil),
 			want: map[string]string{"alertname": "HighCPU"},
 		},
 		{
@@ -223,7 +282,8 @@ func TestAlertNotificationMetadata(t *testing.T) {
 
 // Metadata is the one field the push gains; the body changes only for a
 // resolve without a summary. The rest is what decides how banners stack and
-// replace on the devices.
+// replace on the devices. The firing push's identity changes only the
+// resolved push's metadata, never its subtitle or body.
 func TestAlertNotificationFieldsUnchanged(t *testing.T) {
 	const slug = "grafana-0011223344556677"
 	base := pushward.SendNotificationRequest{
@@ -240,6 +300,9 @@ func TestAlertNotificationFieldsUnchanged(t *testing.T) {
 	firing.Body = "CPU is at 97%"
 	resolved := base
 	resolved.Body = "Resolved · CPU back to normal"
+	otherInstance := base
+	otherInstance.Subtitle = "Grafana · node-2:9100"
+	otherInstance.Body = "Resolved · CPU back to normal on node-2"
 	noSummary := base
 	noSummary.Subtitle = "Grafana"
 	noSummary.Body = "Resolved · HighCPU"
@@ -252,7 +315,8 @@ func TestAlertNotificationFieldsUnchanged(t *testing.T) {
 	}{
 		{"firing", cpuAlert(), false, firing},
 		{"resolved", cpuAlertResolved(), true, resolved},
-		{"resolved without a summary", namedAlert("HighCPU"), true, noSummary},
+		{"resolved by another instance", node2Resolved().resolvedAs(identityOf(cpuAlert())), true, otherInstance},
+		{"resolved without a summary", namedAlert("HighCPU", identityOf(cpuAlert())), true, noSummary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := buildAlertNotification(tc.a, slug, "HighCPU", tc.resolved, pushward.LevelCritical)

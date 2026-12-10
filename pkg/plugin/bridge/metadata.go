@@ -24,22 +24,64 @@ const (
 )
 
 // metaLabels are the labels a push carries, in the order they take entries.
-// The apps file an alert's pushes under alertname and tell its instances apart
-// by the first of instance, pod, job, job_name, container, service and
-// namespace that is set.
 var metaLabels = []string{"alertname", "severity", "instance", "job", "job_name", "namespace", "cluster", "pod", "container", "service"}
+
+// instanceLabels are the labels the apps tell the instances of one alert
+// apart by, the first one set winning; with none set they go by the
+// fingerprint. The newest push under an alert name and instance decides
+// whether the apps show that instance firing.
+var instanceLabels = []string{"instance", "pod", "job", "job_name", "container", "service", "namespace"}
+
+// pushIdentity is what the apps file an alert push under besides the alert
+// name: the alert's instanceLabels that are set, and its fingerprint.
+type pushIdentity struct {
+	labels      map[string]string
+	fingerprint string
+}
+
+// identityOf is the identity a push about a goes out with.
+func identityOf(a alert) *pushIdentity {
+	id := &pushIdentity{fingerprint: a.Fingerprint}
+	for _, k := range instanceLabels {
+		if v := a.Labels[k]; v != "" {
+			if id.labels == nil {
+				id.labels = make(map[string]string, 1)
+			}
+			id.labels[k] = v
+		}
+	}
+	return id
+}
 
 // alertMetadata is the metadata of a push about a, with the entries, values
 // and caps of the PushWard relay's Grafana webhook for a single alert: the
 // labels above, the fingerprint, each annotation as annotation_<name> in name
 // order, starts_at in UTC, silence_url and generator_url (http and https only)
 // and the values. Empty ones are left out, and nil means none.
+//
+// With a.pushedAs set, the instanceLabels and the fingerprint are those
+// instead of a's own. The plugin pushes once per alert name: the firing push
+// is about the instance that fired first, the resolved one about the instance
+// that resolved last, or about nothing but the name when the backstop ends
+// the alert. Under the firing push's identity the apps take the resolved push
+// for the end of the alert the firing push started.
 func alertMetadata(a alert) map[string]string {
+	labels, fingerprint := a.Labels, a.Fingerprint
+	if id := a.pushedAs; id != nil {
+		labels = make(map[string]string, len(a.Labels)+len(id.labels))
+		for k, v := range a.Labels {
+			if !slices.Contains(instanceLabels, k) {
+				labels[k] = v
+			}
+		}
+		maps.Copy(labels, id.labels)
+		fingerprint = id.fingerprint
+	}
 	m := metaMap{m: make(map[string]string, maxMetaEntries)}
 	for _, k := range metaLabels {
-		m.add(k, a.Labels[k])
+		m.add(k, labels[k])
 	}
-	m.add("fingerprint", a.Fingerprint)
+	m.add("fingerprint", fingerprint)
 	for _, k := range slices.Sorted(maps.Keys(a.Annotations)) {
 		m.add("annotation_"+k, a.Annotations[k])
 	}
