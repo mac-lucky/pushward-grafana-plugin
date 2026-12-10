@@ -590,6 +590,7 @@ func (b *Bridge) sendRowsAhead(ctx context.Context, w *webhook, a alert) {
 		}
 		kept = append(kept, r)
 	}
+	clear(w.rows[len(kept):])
 	w.rows = kept
 }
 
