@@ -208,7 +208,7 @@ type Bridge struct {
 	pwClient *pushward.Client
 	// noRetryClient makes the calls that must not wait out a rate limit: the
 	// retract a resolve waits on (see retractTimeout) and the resolved rows
-	// (sendResolvedRow), which would hold up the alerts after them.
+	// (sendResolvedRow), which would hold up what comes after them.
 	noRetryClient *pushward.Client
 	metricsClient MetricsQuerier
 	grafanaClient GrafanaResolver // nil if auto-extract disabled
@@ -519,25 +519,79 @@ func (b *Bridge) ProcessWebhook(_ context.Context, rawJSON []byte) error {
 	return nil
 }
 
-// handleAlerts processes the alerts of one webhook, in their order.
+// webhook is what the alerts of one webhook share while they are handled in
+// their order. Whoever makes one sends its rows (sendRows) once its alerts
+// are handled; handleFiring and handleResolved make their own for nil.
+type webhook struct {
+	// priorities is payloadPriorities of its alerts.
+	priorities map[string]int
+	// noRetract holds the collapse ids no resolve may retract: an alert
+	// under the id also fires in the webhook, and the retract lands late
+	// and would take its firing push.
+	noRetract map[string]bool
+	// rows are the resolved rows its alerts owe, in the order owed. They go
+	// out after everything else the webhook sends (but see sendRowsAhead),
+	// so on a slow API they cannot use up its deadline before an alert's
+	// Live Activity calls or its firing or resolved push, which nothing
+	// sends again.
+	rows []owedRow
+}
+
+// owedRow is a resolved row a webhook holds: what sendResolvedRow takes.
+type owedRow struct {
+	logger    *slog.Logger
+	a         alert
+	alertname string
+}
+
+// owe adds the resolved row of a to those w sends last.
+func (w *webhook) owe(logger *slog.Logger, a alert, alertname string) {
+	w.rows = append(w.rows, owedRow{logger: logger, a: a, alertname: alertname})
+}
+
+// sendRows sends the resolved rows w holds, in the order owed.
+func (b *Bridge) sendRows(ctx context.Context, w *webhook) {
+	for _, r := range w.rows {
+		b.sendResolvedRow(ctx, r.logger, r.a, r.alertname)
+	}
+	w.rows = nil
+}
+
+// sendRowsAhead sends, ahead of the firing push about a, the rows w holds
+// that the apps file under the same alert name and instance key. Sent after
+// it, a row would be the newer of the two and the apps would stop counting
+// the alert as firing.
+func (b *Bridge) sendRowsAhead(ctx context.Context, w *webhook, a alert) {
+	name, key := a.Labels["alertname"], identityOf(a).key()
+	kept := w.rows[:0]
+	for _, r := range w.rows {
+		if r.a.Labels["alertname"] == name && identityOf(r.a).key() == key {
+			b.sendResolvedRow(ctx, r.logger, r.a, r.alertname)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	w.rows = kept
+}
+
+// handleAlerts processes the alerts of one webhook, in their order, and then
+// sends the resolved rows they owe.
 func (b *Bridge) handleAlerts(ctx context.Context, alerts []alert) {
-	priorities := b.payloadPriorities(alerts)
-	// No resolve may retract a collapse id that also fires in this
-	// payload: the retract lands late and would take the firing push.
-	noRetract := make(map[string]bool)
+	w := &webhook{priorities: b.payloadPriorities(alerts), noRetract: make(map[string]bool)}
 	for _, a := range alerts {
 		if a.Status == alertStatusFiring {
-			noRetract[alertCollapseID(a.Labels["alertname"])] = true
+			w.noRetract[alertCollapseID(a.Labels["alertname"])] = true
 		}
 	}
 	for _, a := range alerts {
 		switch a.Status {
 		case alertStatusFiring:
-			b.handleFiring(ctx, a, priorities)
+			b.handleFiring(ctx, a, w)
 		case alertStatusResolved:
-			b.handleResolved(ctx, a, noRetract)
+			b.handleResolved(ctx, a, w)
 		}
 	}
+	b.sendRows(ctx, w)
 }
 
 // payloadPriorities maps the key of each firing alert in one webhook to the
@@ -562,9 +616,14 @@ func (b *Bridge) payloadPriorities(alerts []alert) map[string]int {
 	return out
 }
 
-// handleFiring processes one firing alert. priorities is the payload's
-// per-key maximum from payloadPriorities; nil leaves each alert at its own.
-func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[string]int) {
+// handleFiring processes one firing alert of the webhook w; nil takes a as a
+// webhook of its own. w.priorities is the payload's per-key maximum; nil
+// leaves each alert at its own.
+func (b *Bridge) handleFiring(ctx context.Context, a alert, w *webhook) {
+	if w == nil {
+		w = new(webhook)
+		defer b.sendRows(ctx, w)
+	}
 	if a.Fingerprint == "" {
 		slog.Warn("alert has empty fingerprint, skipping")
 		return
@@ -581,7 +640,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 	seriesLabel := a.Annotations["pushward_series_label"]
 
 	priority := b.priorityFor(a)
-	if p, ok := priorities[mapKey]; ok {
+	if p, ok := w.priorities[mapKey]; ok {
 		priority = max(priority, p)
 	}
 	// raise is set when a tracked activity has to go up to a more severe
@@ -648,7 +707,7 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 		// No Live Activity: one push when the alert starts firing, none on
 		// the repeats, the resolve sends the other.
 		if isNew {
-			b.notifyFiring(ctx, logger, a, mapKey, slug, alertname)
+			b.notifyFiring(ctx, logger, w, a, mapKey, slug, alertname)
 		}
 		return
 	}
@@ -682,12 +741,13 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 			b.record(alertname, slug, "create", false, err.Error())
 			if push {
 				// No deep link: the server knows no activity under slug.
+				b.sendRowsAhead(ctx, w, a)
 				b.sendAlertNotification(ctx, logger, a, "", slug, alertname, false, b.ackEnabled())
 				// A later webhook whose create worked forgets the key but
 				// tracks the alert, so either one means it still fires. The
 				// kept push goes first: a create still in flight takes it
 				// over, and one that fails keeps it.
-				b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, false, func() (*pushIdentity, bool) {
+				b.endPushIfGone(ctx, logger, w, a, mapKey, alertname, slug, false, func() (*pushIdentity, bool) {
 					if p, ok := b.pushedNoActivity[mapKey]; ok {
 						return p.as, true
 					}
@@ -724,8 +784,9 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 	// return, so the user is still notified when the alert carries no values yet.
 	if isNew && b.cfg.AlsoNotify && !pushed {
 		defer func() {
+			b.sendRowsAhead(ctx, w, a)
 			b.sendAlertNotification(ctx, logger, a, slug, slug, alertname, false, b.ackEnabled())
-			b.cancelAckIfGone(ctx, logger, a, mapKey, alertname, slug, false)
+			b.cancelAckIfGone(ctx, logger, w, a, mapKey, alertname, slug, false)
 		}()
 	}
 
@@ -869,19 +930,20 @@ func (b *Bridge) storeQuery(mapKey, expr, refID string) (string, string) {
 // It carries no deep link: there is no activity to open, and a slug the server
 // does not know is a 422 that loses the whole push. slug still tags it, so the
 // resolve can stop its repeats.
-func (b *Bridge) notifyFiring(ctx context.Context, logger *slog.Logger, a alert, mapKey, slug, alertname string) {
+func (b *Bridge) notifyFiring(ctx context.Context, logger *slog.Logger, w *webhook, a alert, mapKey, slug, alertname string) {
+	b.sendRowsAhead(ctx, w, a)
 	b.sendAlertNotification(ctx, logger, a, "", slug, alertname, false, b.ackOn())
-	b.cancelAckIfGone(ctx, logger, a, mapKey, alertname, slug, true)
+	b.cancelAckIfGone(ctx, logger, w, a, mapKey, alertname, slug, true)
 }
 
 // cancelAckIfGone ends what the firing push just sent for a, the alert under
 // mapKey, left on the devices when the alert is no longer tracked: a resolve
 // handled while that push was still pending had nothing to end yet, and its
 // resolved push went out first. It stops the repeats, with RetractOnResolve
-// takes the push back, and otherwise adds a resolved row after it (see
+// takes the push back, and otherwise owes w a resolved row after it (see
 // endPushIfGone). notifyOnly says whether the alert has no Live Activity.
-func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool) {
-	b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, notifyOnly, func() (*pushIdentity, bool) {
+func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, w *webhook, a alert, mapKey, alertname, slug string, notifyOnly bool) {
+	b.endPushIfGone(ctx, logger, w, a, mapKey, alertname, slug, notifyOnly, func() (*pushIdentity, bool) {
 		if s, ok := b.active[mapKey]; ok {
 			return s.pushedAs, true
 		}
@@ -899,7 +961,7 @@ func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, a ale
 // left standing, under another instance, which fired before the push landed:
 // its resolve answers that instance only. While it is tracked again its
 // repeats and its push stay, as they share the tag and collapse id.
-func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool, trackedAs func() (*pushIdentity, bool)) {
+func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, w *webhook, a alert, mapKey, alertname, slug string, notifyOnly bool, trackedAs func() (*pushIdentity, bool)) {
 	ack, retract, rows := b.ackFor(notifyOnly), b.retractFor(notifyOnly), b.rowsFor(notifyOnly)
 	if !ack && !retract && !rows {
 		return
@@ -923,7 +985,7 @@ func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, a alert
 		}
 	}
 	if rows && !answered {
-		b.sendResolvedRow(ctx, logger, namedAlert(a.Labels["alertname"], identityOf(a)), alertname)
+		w.owe(logger, namedAlert(a.Labels["alertname"], identityOf(a)), alertname)
 	}
 }
 
@@ -1006,13 +1068,17 @@ func (b *Bridge) repeatValues(mapKey string) map[string]float64 {
 	return latest.values
 }
 
-// handleResolved processes one resolved alert. noRetract holds the collapse
-// ids its payload must not retract (see ProcessWebhook). A resolve under an
-// id this instance ended already (Bridge.ended) sends nothing under it, so a
-// payload retracts each id once; when that end's queued retract then fails,
-// such a resolve (another alert without a name) has no resolved push to fall
-// back on.
-func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[string]bool) {
+// handleResolved processes one resolved alert of the webhook w; nil takes a
+// as a webhook of its own. w.noRetract holds the collapse ids the payload
+// must not retract. A resolve under an id this instance ended already
+// (Bridge.ended) sends nothing under it, so a payload retracts each id once;
+// when that end's queued retract then fails, such a resolve (another alert
+// without a name) has no resolved push to fall back on.
+func (b *Bridge) handleResolved(ctx context.Context, a alert, w *webhook) {
+	if w == nil {
+		w = new(webhook)
+		defer b.sendRows(ctx, w)
+	}
 	if a.Fingerprint == "" {
 		slog.Warn("alert has empty fingerprint, skipping")
 		return
@@ -1053,7 +1119,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		if !known {
 			p, known = b.standing[mapKey]
 		}
-		if noRetract[id] && a.Labels["alertname"] != "" {
+		if w.noRetract[id] && a.Labels["alertname"] != "" {
 			// The alert name fires in this payload: left alone, and the
 			// firing alert takes the push over. The resolving instance still
 			// gets the row it may be owed (ownRow, unknownRow). Alerts
@@ -1069,12 +1135,12 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			b.mu.Unlock()
 			b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
 			if row {
-				b.sendResolvedRow(ctx, logger, a, alertname)
+				w.owe(logger, a, alertname)
 			}
 			return
 		}
 		delete(b.standing, mapKey)
-		retract := !noRetract[id] && b.retractFor(notifyOnly) && b.endedOnce(id)
+		retract := !w.noRetract[id] && b.retractFor(notifyOnly) && b.endedOnce(id)
 		first := markOnce(b.endedSlugs, slug)
 		// unanswered: a firing push may name the resolving instance
 		// (unknownRow), and it has no resolved push or row since. own: the
@@ -1113,10 +1179,10 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			// the user heard of the end, the apps still need the row, under
 			// the firing push's identity or, with none kept, under the
 			// resolving instance's, which a firing push may name.
-			b.sendResolvedRow(ctx, logger, answer, alertname)
+			w.owe(logger, answer, alertname)
 		}
 		if own {
-			b.sendResolvedRow(ctx, logger, a, alertname)
+			w.owe(logger, a, alertname)
 		}
 		return
 	}
@@ -1130,7 +1196,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		b.mu.Unlock()
 		logger.Info("instance resolved, other instances still firing", "remaining", remaining)
 		if row {
-			b.sendResolvedRow(ctx, logger, a, alertname)
+			w.owe(logger, a, alertname)
 		}
 		return
 	}
@@ -1149,7 +1215,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 	delete(b.active, mapKey)
 	delete(b.pushedNoActivity, mapKey)
 	markOnce(b.endedSlugs, slug)
-	retract := !noRetract[id]
+	retract := !w.noRetract[id]
 	// Another alert under the id (one without a name) was ended already, and
 	// what this one showed under it went with that.
 	quiet := retract && b.retractFor(notifyOnly) && !b.endedOnce(id)
@@ -1163,7 +1229,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			b.sendResolved(ctx, logger, a.withIdentity(pushedAs), "", slug, alertname, true, retract)
 		}
 		if own {
-			b.sendResolvedRow(ctx, logger, a, alertname)
+			w.owe(logger, a, alertname)
 		}
 		return
 	}
@@ -1221,7 +1287,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		b.sendResolved(ctx, logger, a.withIdentity(pushedAs), linkSlug, slug, alertname, false, ended && retract)
 	}
 	if own {
-		b.sendResolvedRow(ctx, logger, a, alertname)
+		w.owe(logger, a, alertname)
 	}
 }
 
@@ -1653,7 +1719,7 @@ func (b *Bridge) sendAlertNotification(ctx context.Context, logger *slog.Logger,
 // firing. Not with an encryption key configured: the notification would go
 // without its metadata and file under no alert, and the pushes it answers
 // carried none either. Sent once, not retried: a webhook can owe many rows,
-// and one that waited out a rate limit would hold up the alerts after it.
+// and one that waited out a rate limit would hold up the rest.
 func (b *Bridge) sendResolvedRow(ctx context.Context, logger *slog.Logger, a alert, alertname string) {
 	if b.cfg.E2EKey != nil || b.cfg.E2EKeyError != "" {
 		return

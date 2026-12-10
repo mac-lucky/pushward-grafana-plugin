@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mac-lucky/pushward-integrations/shared/pushward"
 	"github.com/mac-lucky/pushward-integrations/shared/testutil"
 )
 
@@ -262,8 +263,9 @@ func TestResolvedPushPairsAfterTrackingLost(t *testing.T) {
 		{"End, then one instance resolves as another fires in the same payload", alsoNotify, func(b *Bridge, _ func() *Bridge) {
 			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
 			b.Forget(ctx, slug)
-			noRetract := map[string]bool{alertCollapseID("HighCPU"): true}
-			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), noRetract)
+			w := &webhook{noRetract: map[string]bool{alertCollapseID("HighCPU"): true}}
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), w)
+			b.sendRows(ctx, w)
 			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
 			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
 		}, 3, 0},
@@ -458,7 +460,7 @@ func TestResolvedPushPairsAfterRestartInGroupedWebhooks(t *testing.T) {
 // After a restart, every instance of a big alert resolving at once adds at
 // most answerCap notifications, the resolved push included: each one
 // counts against the account's quota. A row the server throttles is not
-// tried again, so it cannot hold up the alerts after it in the webhook.
+// tried again, so it cannot hold up the rows after it.
 func TestResolvedRowsAfterRestartCapped(t *testing.T) {
 	ctx := context.Background()
 	// rows counts the inbox-only requests; the second one is throttled, and
@@ -495,6 +497,114 @@ func TestResolvedRowsAfterRestartCapped(t *testing.T) {
 
 	if n := rows.Load(); n != answerCap-1 {
 		t.Errorf("got %d inbox-only rows, want %d next to the resolved push, the throttled one not tried again", n, answerCap-1)
+	}
+}
+
+// A webhook sends the resolved rows it owes after its other calls. With
+// Grafana's default grouping all instances of an alert resolve in one
+// webhook, and after a restart every one that fired before it owes a row.
+// Sent as they came, the rows went out ahead of the last instance's end of
+// the Live Activity and its resolved push, and on a slow API used up the
+// webhook's deadline before those two, which nothing tries again.
+func TestResolvedRowsGoLast(t *testing.T) {
+	ctx := context.Background()
+	s := newStubServer(t)
+	cfg := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+
+	const n = 20
+	var fire, resolve []alert
+	for i := range n {
+		node, fp := "node-"+strconv.Itoa(i), "fp"+strconv.Itoa(i)
+		a := instanceAlert(node, fp)
+		a.StartsAt = old
+		fire = append(fire, a)
+		r := resolvedInstance(node, fp)
+		r.StartsAt = old
+		resolve = append(resolve, r)
+	}
+	newTestBridge(t, s.URL, nil, cfg).handleAlerts(ctx, fire)
+	b := newTestBridge(t, s.URL, nil, cfg)
+	b.started = time.Now()
+	b.handleAlerts(ctx, fire)
+	s.mu.Lock()
+	from := len(s.reqs)
+	s.mu.Unlock()
+
+	b.handleAlerts(ctx, resolve)
+
+	s.mu.Lock()
+	reqs := append([]recordedReq(nil), s.reqs[from:]...)
+	s.mu.Unlock()
+	ended, pushed, firstRow, rows := -1, -1, -1, 0
+	for i, r := range reqs {
+		switch {
+		case r.method == http.MethodPatch && r.body["state"] == pushward.StateEnded:
+			ended = i
+		case r.path == "/notifications" && r.body["push"] == false:
+			rows++
+			if firstRow < 0 {
+				firstRow = i
+			}
+		case r.path == "/notifications":
+			pushed = i
+		}
+	}
+	if ended < 0 || pushed < 0 {
+		t.Fatalf("got no ENDED update (%d) or no resolved push (%d)", ended, pushed)
+	}
+	if rows != n-1 {
+		t.Errorf("got %d inbox-only rows, want %d", rows, n-1)
+	}
+	if firstRow < ended || firstRow < pushed {
+		t.Errorf("first inbox-only row is call %d, before the ENDED update (call %d) or the resolved push (call %d)", firstRow, ended, pushed)
+	}
+	var notifs []map[string]any
+	for _, r := range s.notifications() {
+		notifs = append(notifs, r.body)
+	}
+	if firing := stillFiring(notifs); len(firing) != 0 {
+		t.Errorf("the apps count %v as firing after the resolve", firing)
+	}
+}
+
+// A row still goes out ahead of a firing push later in its webhook that the
+// apps file under the same alert and instance: after it, the row would be
+// the newer of the two and the apps would stop counting the alert as firing.
+func TestResolvedRowAheadOfFiringPushUnderItsKey(t *testing.T) {
+	ctx := context.Background()
+	s := newStubServer(t)
+	cfg := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	// Two series of one alert on one node, two disks say: one instance key.
+	disk := func(mount, fp string) alert {
+		a := instanceAlert("node-1", fp)
+		a.Labels["mountpoint"] = mount
+		a.StartsAt = old
+		return a
+	}
+	root, data := disk("/", "fpA"), disk("/data", "fpB")
+	newTestBridge(t, s.URL, nil, cfg).handleAlerts(ctx, []alert{root})
+	b := newTestBridge(t, s.URL, nil, cfg)
+	b.started = time.Now()
+	resolved := root
+	resolved.Status = alertStatusResolved
+
+	b.handleAlerts(ctx, []alert{resolved, data})
+
+	var notifs []map[string]any
+	var rows int
+	for _, r := range s.notifications() {
+		notifs = append(notifs, r.body)
+		if r.body["push"] == false {
+			rows++
+		}
+	}
+	if rows != 1 {
+		t.Errorf("got %d inbox-only rows, want 1: %v", rows, notifs)
+	}
+	if firing := stillFiring(notifs); len(firing) != 1 || firing[0] != "HighCPU/node-1:9100" {
+		t.Errorf("the apps count %v as firing, want the disk still firing\nnotifications: %v", firing, notifs)
 	}
 }
 

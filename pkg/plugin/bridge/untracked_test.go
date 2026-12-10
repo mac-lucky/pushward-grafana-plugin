@@ -62,7 +62,7 @@ func TestUntrackedResolveEndsActivity(t *testing.T) {
 			b := newTestBridge(t, m.url, nil, tc.cfg)
 			firingOnMock(t, b)
 
-			b.handleResolved(context.Background(), resolvedAlert(), map[string]bool{})
+			b.handleResolved(context.Background(), resolvedAlert(), nil)
 
 			ended := endedPatches(t, m)
 			if len(ended) != 1 {
@@ -195,7 +195,9 @@ func TestUntrackedResolveSkips(t *testing.T) {
 				tc.before(t, b)
 			}
 
-			b.handleResolved(context.Background(), tc.a, tc.noRetract)
+			w := &webhook{noRetract: tc.noRetract}
+			b.handleResolved(context.Background(), tc.a, w)
+			b.sendRows(context.Background(), w)
 
 			if got := len(endedPatches(t, m)); got != tc.wantEnded {
 				t.Errorf("got %d ENDED updates, want %d", got, tc.wantEnded)

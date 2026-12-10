@@ -87,7 +87,7 @@ func TestRetractOnEveryEnd(t *testing.T) {
 			b.Forget(context.Background(), slug)
 		}},
 		{"resolved webhook for an untracked alert", func(t *testing.T, b *Bridge) {
-			b.handleResolved(context.Background(), resolvedAlert(), map[string]bool{})
+			b.handleResolved(context.Background(), resolvedAlert(), nil)
 		}},
 	}
 	for _, tc := range cases {
@@ -324,7 +324,7 @@ func TestNoRetractWithoutAPush(t *testing.T) {
 			b.Forget(context.Background(), slug)
 		}},
 		{"resolved webhook for an untracked alert", func(b *Bridge) {
-			b.handleResolved(context.Background(), resolvedAlert(), map[string]bool{})
+			b.handleResolved(context.Background(), resolvedAlert(), nil)
 		}},
 	}
 	for _, tc := range cases {

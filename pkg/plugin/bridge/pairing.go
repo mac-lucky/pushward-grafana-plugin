@@ -21,7 +21,7 @@ import "time"
 // resolve that answers the push drops it, and a firing alert tracked under
 // the key again takes it over. A firing push that lands once its alert is no
 // longer kept under the push's instance key (its resolve overtook it, and
-// the alert may fire again under another instance) gets a resolved row right
+// the alert may fire again under another instance) gets a resolved row
 // after it (endPushIfGone).
 //
 // A firing push the plugin kept no identity of (one sent before a settings
@@ -35,6 +35,11 @@ import "time"
 // alert slug, the instance keys answered since, so none gets two, and stops
 // at answerCap: each row is a notification on the account's plan. A firing
 // alert tracked under the slug again drops it.
+//
+// A webhook sends the rows it owes after everything else it sends (webhook),
+// except a row the apps file under the same key as a firing push later in
+// the webhook: that one goes just before the push, which has to be the
+// newer.
 
 // answerCap bounds the instances answered under one slug, and with them the
 // resolved rows of one alert.
