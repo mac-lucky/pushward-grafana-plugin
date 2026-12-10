@@ -688,34 +688,66 @@ func TestOwnRow(t *testing.T) {
 // while the Live Activity calls run) sends its resolved push first, and the
 // firing push lands after it, the newest under its key. A resolved row under
 // the same identity follows it, so the apps do not count the alert as firing.
+// That holds when the alert fires again under another instance before the
+// push lands, too: the plugin tracks it under that instance then, and its
+// resolve answers that one, never the late push.
 func TestResolvedRowAfterOvertakenFiringPush(t *testing.T) {
 	ctx := context.Background()
 	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
 	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	send := func(b *Bridge, alerts ...alert) { b.handleAlerts(ctx, alerts) }
+	resolveNode1 := func(b *Bridge) { send(b, resolvedInstance("node-1", "fpA")) }
+	resolveNode2 := func(b *Bridge) { send(b, resolvedInstance("node-2", "fpB")) }
+	sameWebhook := func(b *Bridge) {
+		send(b, resolvedInstance("node-1", "fpA"), instanceAlert("node-2", "fpB"))
+	}
+	nextWebhook := func(b *Bridge) {
+		send(b, resolvedInstance("node-1", "fpA"))
+		send(b, instanceAlert("node-2", "fpB"))
+	}
+	resolvedFirst := "Resolved · CPU back to normal on node-1"
 	for _, tc := range []struct {
 		name   string
 		cfg    Config
 		refuse bool // PushWard refuses the Live Activity, so the push goes out without one
+		// meanwhile runs once the firing push of node-1 reached PushWard and
+		// before PushWard took it; after runs once it did.
+		meanwhile, after func(b *Bridge)
+		// first is the body of what overtakes the firing push of node-1.
+		first string
 	}{
-		{"Live Activity", alsoNotify, false},
-		{"Live Activity refused", alsoNotify, true},
-		{"no Live Activity", notifyOnly, false},
+		{"Live Activity", alsoNotify, false, resolveNode1, nil, resolvedFirst},
+		{"Live Activity refused", alsoNotify, true, resolveNode1, nil, resolvedFirst},
+		{"no Live Activity", notifyOnly, false, resolveNode1, nil, resolvedFirst},
+		{"fires again under another instance in the same webhook", alsoNotify, false, sameWebhook, resolveNode2, resolvedFirst},
+		// The push of node-1, kept since PushWard refused its Live Activity,
+		// stands for node-2 then: node-2 pushes under its identity, and its
+		// resolve answers both.
+		{"fires again under another instance in the same webhook, Live Activity refused", alsoNotify, true, sameWebhook, resolveNode2, "CPU is high on node-2"},
+		{"fires again under another instance in the same webhook, no Live Activity", notifyOnly, false, sameWebhook, resolveNode2, resolvedFirst},
+		{"fires again under another instance in the next webhook", alsoNotify, false, nextWebhook, resolveNode2, resolvedFirst},
+		{"fires again under another instance in the next webhook, Live Activity refused", alsoNotify, true, nextWebhook, resolveNode2, resolvedFirst},
+		{"fires again under another instance in the next webhook, no Live Activity", notifyOnly, false, nextWebhook, resolveNode2, resolvedFirst},
+		{"fires again under another instance, then End", alsoNotify, false, func(b *Bridge) {
+			sameWebhook(b)
+			b.Forget(ctx, makeSlug("HighCPU"))
+		}, resolveNode2, resolvedFirst},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				b      *Bridge
-				mu     sync.Mutex
-				notifs []map[string]any
-				once   sync.Once
+				b         *Bridge
+				mu        sync.Mutex
+				notifs    []map[string]any
+				overtaken atomic.Bool
 			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if r.URL.Path == "/notifications" {
-					// The firing push gets here only after the resolve's
-					// webhook went through.
-					if s, _ := body["body"].(string); !strings.HasPrefix(s, "Resolved · ") {
-						once.Do(func() { b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil) })
+					// The firing push of node-1 gets here only after the
+					// webhooks of meanwhile went through.
+					if s, _ := body["body"].(string); s == "CPU is high on node-1" && overtaken.CompareAndSwap(false, true) {
+						tc.meanwhile(b)
 					}
 					mu.Lock()
 					notifs = append(notifs, body)
@@ -730,11 +762,83 @@ func TestResolvedRowAfterOvertakenFiringPush(t *testing.T) {
 			b = newTestBridge(t, srv.URL, nil, tc.cfg)
 
 			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			if tc.after != nil {
+				tc.after(b)
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
-			if len(notifs) < 2 || notifs[0]["body"] != "Resolved · CPU back to normal on node-1" {
-				t.Fatalf("want the resolved push ahead of the firing push, got %v", notifs)
+			if len(notifs) < 2 || notifs[0]["body"] != tc.first {
+				t.Fatalf("want %q ahead of the firing push, got %v", tc.first, notifs)
+			}
+			if firing := stillFiring(notifs); len(firing) != 0 {
+				t.Errorf("the apps count %v as firing\nnotifications: %v", firing, notifs)
+			}
+		})
+	}
+}
+
+// Alerts without an alert name share one collapse id but each is its own
+// alert, keyed by its fingerprint. One that resolves while another fires in
+// the same webhook gets its resolved push or row like any resolve: the other
+// one takes nothing of it over. Which push the plugin kept for it does not
+// matter: one sent when PushWard refused its Live Activity, or one left
+// standing by End or the stale sweep.
+func TestAnonymousResolveBesideAnotherFiring(t *testing.T) {
+	ctx := context.Background()
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	anon := func(node, fp, status string) alert {
+		a := alert{
+			Status:      status,
+			Fingerprint: fp,
+			Labels:      map[string]string{"instance": node + ":9100"},
+			Annotations: map[string]string{"summary": "disk full on " + node},
+		}
+		if status == alertStatusResolved {
+			a.Annotations = map[string]string{"summary": "disk fine on " + node}
+		}
+		return a
+	}
+	send := func(b *Bridge, alerts ...alert) { b.handleAlerts(ctx, alerts) }
+
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		refuse bool // PushWard refuses every Live Activity
+		// untrack makes the plugin stop tracking x while its push stands.
+		untrack func(b *Bridge)
+	}{
+		{"Live Activity refused", alsoNotify, true, nil},
+		{"Live Activity ended from the Activities page", alsoNotify, false, func(b *Bridge) {
+			b.Forget(ctx, makeSlug("fpX"))
+		}},
+		{"no Live Activity, stale sweep", notifyOnly, false, func(b *Bridge) {
+			b.mu.Lock()
+			b.active["fpX"].lastSeen = time.Now().Add(-time.Hour)
+			b.mu.Unlock()
+			b.sweepStale(ctx, time.Minute)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStubServerFunc(t, func(path string) int {
+				if tc.refuse && path == "/activities" {
+					return http.StatusUnprocessableEntity
+				}
+				return http.StatusOK
+			})
+			b := newTestBridge(t, s.URL, nil, tc.cfg)
+
+			send(b, anon("node-x", "fpX", alertStatusFiring))
+			if tc.untrack != nil {
+				tc.untrack(b)
+			}
+			send(b, anon("node-x", "fpX", alertStatusResolved), anon("node-y", "fpY", alertStatusFiring))
+			send(b, anon("node-y", "fpY", alertStatusResolved))
+
+			var notifs []map[string]any
+			for _, r := range s.notifications() {
+				notifs = append(notifs, r.body)
 			}
 			if firing := stillFiring(notifs); len(firing) != 0 {
 				t.Errorf("the apps count %v as firing\nnotifications: %v", firing, notifs)
@@ -749,7 +853,8 @@ func TestResolvedRowAfterOvertakenFiringPush(t *testing.T) {
 // alert pushes come around it. With Retract on resolve it names no alert, as
 // the alert pushes then do not, so it never makes the apps draw the source by
 // alert either. Sealed, it is one push without metadata and no row, as a
-// sealed alert push.
+// sealed alert push, and counts as firing whenever another sender makes the
+// apps draw the source by alert: nothing can be filed under its key.
 func TestTestNotificationLeavesNoFiringAlert(t *testing.T) {
 	ctx := context.Background()
 	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}

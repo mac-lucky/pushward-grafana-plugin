@@ -17,9 +17,12 @@ import "time"
 // it anew): in alertState.pushedAs while the alert is tracked, in
 // Bridge.pushedNoActivity while its push went out without a Live Activity,
 // and in Bridge.standing once End, the stale sweep or a resolve in a payload
-// that fires the alert again left its push on the devices untracked. The
+// that fires the alert name again left its push on the devices untracked. The
 // resolve that answers the push drops it, and a firing alert tracked under
-// the key again takes it over.
+// the key again takes it over. A firing push that lands once its alert is no
+// longer kept under the push's instance key (its resolve overtook it, and
+// the alert may fire again under another instance) gets a resolved row right
+// after it (endPushIfGone).
 //
 // A firing push the plugin kept no identity of (one sent before a settings
 // save, a restart or an upgrade, or under an activity ended from the
@@ -58,6 +61,12 @@ func (id *pushIdentity) key() string {
 		}
 	}
 	return id.fingerprint
+}
+
+// sameKey reports whether a resolve under id answers a push under key: id
+// has that key, or is not known (nil), which the plugin takes for the same.
+func sameKey(id *pushIdentity, key string) bool {
+	return id == nil || id.key() == key
 }
 
 // identityOf is the identity a push about a goes out with: a.pushedAs when

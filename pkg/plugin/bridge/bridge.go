@@ -680,11 +680,17 @@ func (b *Bridge) handleFiring(ctx context.Context, a alert, priorities map[strin
 				// No deep link: the server knows no activity under slug.
 				b.sendAlertNotification(ctx, logger, a, "", slug, alertname, false, b.ackEnabled())
 				// A later webhook whose create worked forgets the key but
-				// tracks the alert, so either one means it still fires.
-				b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, false, func() bool {
-					_, pushed := b.pushedNoActivity[mapKey]
-					_, tracked := b.active[mapKey]
-					return pushed || tracked
+				// tracks the alert, so either one means it still fires. The
+				// kept push goes first: a create still in flight takes it
+				// over, and one that fails keeps it.
+				b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, false, func() (*pushIdentity, bool) {
+					if p, ok := b.pushedNoActivity[mapKey]; ok {
+						return p.as, true
+					}
+					if s, ok := b.active[mapKey]; ok {
+						return s.pushedAs, true
+					}
+					return nil, false
 				})
 			}
 			return
@@ -871,38 +877,48 @@ func (b *Bridge) notifyFiring(ctx context.Context, logger *slog.Logger, a alert,
 // takes the push back, and otherwise adds a resolved row after it (see
 // endPushIfGone). notifyOnly says whether the alert has no Live Activity.
 func (b *Bridge) cancelAckIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool) {
-	b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, notifyOnly, func() bool {
-		_, ok := b.active[mapKey]
-		return ok
+	b.endPushIfGone(ctx, logger, a, mapKey, alertname, slug, notifyOnly, func() (*pushIdentity, bool) {
+		if s, ok := b.active[mapKey]; ok {
+			return s.pushedAs, true
+		}
+		return nil, false
 	})
 }
 
-// endPushIfGone is cancelAckIfGone with isTracked, called under b.mu, saying
-// whether the alert is still there.
-func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool, isTracked func() bool) {
+// endPushIfGone is cancelAckIfGone with trackedAs, called under b.mu, saying
+// whether the alert is still there and with which identity.
+//
+// The push is answered when the alert is tracked, or left standing (End, the
+// stale sweep), under the push's key: the resolve that comes answers that
+// key. Otherwise the push is the newest under its key, after the resolved
+// push, and gets a resolved row. That includes an alert tracked again, or
+// left standing, under another instance, which fired before the push landed:
+// its resolve answers that instance only. While it is tracked again its
+// repeats and its push stay, as they share the tag and collapse id.
+func (b *Bridge) endPushIfGone(ctx context.Context, logger *slog.Logger, a alert, mapKey, alertname, slug string, notifyOnly bool, trackedAs func() (*pushIdentity, bool)) {
 	ack, retract, rows := b.ackFor(notifyOnly), b.retractFor(notifyOnly), b.rowsFor(notifyOnly)
 	if !ack && !retract && !rows {
 		return
 	}
+	key := identityOf(a).key()
 	b.mu.Lock()
-	tracked := isTracked()
-	_, standing := b.standing[mapKey]
+	as, tracked := trackedAs()
+	p, standing := b.standing[mapKey]
+	answered := (tracked && sameKey(as, key)) || (standing && sameKey(p.as, key))
 	if !tracked && retract {
 		b.endedOnce(alertCollapseID(alertname))
 	}
 	b.mu.Unlock()
-	if tracked {
+	if tracked && answered {
 		return
 	}
-	b.cancelAck(ctx, logger, alertname, slug, ack)
-	if retract {
-		b.queueRetract(logger, alertname, slug)
+	if !tracked {
+		b.cancelAck(ctx, logger, alertname, slug, ack)
+		if retract {
+			b.queueRetract(logger, alertname, slug)
+		}
 	}
-	if rows && !standing {
-		// The push is the newest under its key, after the resolved push, so
-		// the apps would count the alert as firing. A push left standing (End,
-		// the stale sweep) is no such case: its alert has not resolved, and
-		// the resolve that comes answers it.
+	if rows && !answered {
 		b.sendResolvedRow(ctx, logger, namedAlert(a.Labels["alertname"], identityOf(a)), alertname)
 	}
 }
@@ -1033,10 +1049,12 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		if !known {
 			p, known = b.standing[mapKey]
 		}
-		if noRetract[id] {
+		if noRetract[id] && a.Labels["alertname"] != "" {
 			// The alert name fires in this payload: left alone, and the
 			// firing alert takes the push over. The resolving instance still
-			// gets the row it may be owed (ownRow, unknownRow).
+			// gets the row it may be owed (ownRow, unknownRow). Alerts
+			// without a name share the id but are keyed by fingerprint, so
+			// the one firing takes nothing over: theirs go on below.
 			var row bool
 			if known {
 				b.markStanding(mapKey, p.as)
@@ -1052,7 +1070,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			return
 		}
 		delete(b.standing, mapKey)
-		retract := b.retractFor(notifyOnly) && b.endedOnce(id)
+		retract := !noRetract[id] && b.retractFor(notifyOnly) && b.endedOnce(id)
 		first := markOnce(b.endedSlugs, slug)
 		// unanswered: a firing push may name the resolving instance
 		// (unknownRow), and it has no resolved push or row since. own: the
@@ -1077,7 +1095,10 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			linkSlug = slug
 		}
 		if !rows {
-			return // nothing to answer, or the queued retract takes the push back
+			// Nothing to answer: no push went out, or with RetractOnResolve
+			// none named the alert, and a queued retract takes it back
+			// unless another alert under the id fires in this payload.
+			return
 		}
 		answer := a.withIdentity(p.as)
 		switch {
