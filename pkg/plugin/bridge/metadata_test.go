@@ -207,7 +207,7 @@ func TestAlertNotificationMetadata(t *testing.T) {
 			// end the alert node-1's push started. node-1 had no pod label,
 			// so node-2's is left out too.
 			name: "resolved by another instance than the one that fired", alertname: "HighCPU", resolved: true,
-			a: node2Resolved().resolvedAs(identityOf(cpuAlert())),
+			a: node2Resolved().withIdentity(identityOf(cpuAlert())),
 			want: map[string]string{
 				"alertname":          "HighCPU",
 				"severity":           "warning",
@@ -232,7 +232,7 @@ func TestAlertNotificationMetadata(t *testing.T) {
 				Status:      alertStatusResolved,
 				Labels:      map[string]string{"alertname": "QueueBacklog", "instance": "node-2"},
 				Fingerprint: "0f0e0d0d",
-			}.resolvedAs(identityOf(alert{Labels: map[string]string{"alertname": "QueueBacklog"}, Fingerprint: "0f0e0d0c"})),
+			}.withIdentity(identityOf(alert{Labels: map[string]string{"alertname": "QueueBacklog"}, Fingerprint: "0f0e0d0c"})),
 			want: map[string]string{"alertname": "QueueBacklog", "fingerprint": "0f0e0d0c"},
 		},
 		{
@@ -315,7 +315,7 @@ func TestAlertNotificationFieldsUnchanged(t *testing.T) {
 	}{
 		{"firing", cpuAlert(), false, firing},
 		{"resolved", cpuAlertResolved(), true, resolved},
-		{"resolved by another instance", node2Resolved().resolvedAs(identityOf(cpuAlert())), true, otherInstance},
+		{"resolved by another instance", node2Resolved().withIdentity(identityOf(cpuAlert())), true, otherInstance},
 		{"resolved without a summary", namedAlert("HighCPU", identityOf(cpuAlert())), true, noSummary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

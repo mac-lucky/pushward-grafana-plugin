@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mac-lucky/pushward-integrations/shared/testutil"
 )
@@ -173,6 +174,259 @@ func TestResolvedPushPairsWithFiringPush(t *testing.T) {
 				t.Errorf("the apps count %v as firing after the resolve", firing)
 			}
 		})
+	}
+}
+
+// The paths where the plugin stops tracking an alert before its resolve: a
+// restart (a settings save, a Grafana restart, an upgrade), End on the
+// Activities page, the stale sweep. Whichever instance resolves first, the
+// apps end up counting nothing as firing. A resolved push goes out once per
+// alert, as when it is tracked, and not at all after End; what else the
+// apps need goes to the inbox only, without a push.
+func TestResolvedPushPairsAfterTrackingLost(t *testing.T) {
+	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	ctx := context.Background()
+	slug := makeSlug("HighCPU")
+	sweep := func(b *Bridge) {
+		b.mu.Lock()
+		b.active["HighCPU"].lastSeen = time.Now().Add(-time.Hour)
+		b.mu.Unlock()
+		b.sweepStale(ctx, time.Minute)
+	}
+
+	cases := []struct {
+		name string
+		cfg  Config
+		// run gets the bridge and restart, which hands back a new one on the
+		// same server, as a settings save does.
+		run   func(b *Bridge, restart func() *Bridge)
+		want  int // pushes that alert: the firing ones and the resolved ones
+		quiet int // resolved rows sent to the inbox only
+	}{
+		{"restart, no Live Activity", notifyOnly, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			restart().handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 2, 0},
+		{"restart, the other instance resolves first", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b = restart()
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 2, 1},
+		{"restart, the other instance resolves first, no Live Activity", notifyOnly, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b = restart()
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 2, 1},
+		{"End, then the other instance resolves first", alsoNotify, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b.Forget(ctx, slug)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 1, 1},
+		{"restart, End, then the other instance resolves first", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b = restart()
+			b.Forget(ctx, slug)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 1, 2},
+		{"End, then the alert fires again led by another instance", alsoNotify, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.Forget(ctx, slug)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+		}, 3, 0},
+		{"End, then one instance resolves as another fires in the same payload", alsoNotify, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.Forget(ctx, slug)
+			noRetract := map[string]bool{alertCollapseID("HighCPU"): true}
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), noRetract)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+		}, 3, 0},
+		{"stale sweep, then the other instance resolves first", alsoNotify, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			sweep(b)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 2, 0},
+		{"stale sweep, no Live Activity", notifyOnly, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			sweep(b)
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 2, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStubServer(t)
+			restart := func() *Bridge { return newTestBridge(t, s.URL, nil, tc.cfg) }
+
+			tc.run(restart(), restart)
+
+			var notifs []map[string]any
+			var pushed, quiet int
+			for _, r := range s.notifications() {
+				notifs = append(notifs, r.body)
+				if r.body["push"] == false {
+					quiet++
+				} else {
+					pushed++
+				}
+			}
+			if pushed != tc.want || quiet != tc.quiet {
+				t.Errorf("got %d pushes and %d inbox-only rows, want %d and %d: %v", pushed, quiet, tc.want, tc.quiet, notifs)
+			}
+			if firing := stillFiring(notifs); len(firing) != 0 {
+				t.Errorf("the apps count %v as firing after the resolve\nnotifications: %v", firing, notifs)
+			}
+		})
+	}
+}
+
+// The resolved row an untracked resolve adds without a push: the resolved
+// notification as the push would be, under the identity it answers, with
+// push false and nothing that only a push uses (acknowledge, deep link). A
+// duplicate resolve adds no second row. With an encryption key configured,
+// valid or not, no row goes: it could carry no metadata, and the pushes it
+// would answer carried none.
+func TestResolvedRowWithoutPush(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		key  func(t *testing.T, cfg *Config)
+		run  func(b *Bridge, restart func() *Bridge)
+		rows int
+		// from is the instance whose resolve the row is built from: its
+		// subtitle and body, as with any resolved push. Its metadata names
+		// node-1 either way, the instance the firing push named.
+		from string
+	}{
+		{"after a restart", nil, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b = restart()
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 1, "node-1"},
+		{"after End", nil, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b.Forget(ctx, makeSlug("HighCPU"))
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 1, "node-2"},
+		{"after a restart, encryption key", func(t *testing.T, cfg *Config) { cfg.E2EKey = mustKey(t) }, func(b *Bridge, restart func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.handleFiring(ctx, instanceAlert("node-2", "fpB"), nil)
+			b = restart()
+			b.handleResolved(ctx, resolvedInstance("node-2", "fpB"), nil)
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 0, ""},
+		{"after End, key that does not parse", func(t *testing.T, cfg *Config) {
+			cfg.E2EKeyError = "an encryption key is 64 hex characters, got 12"
+		}, func(b *Bridge, _ func() *Bridge) {
+			b.handleFiring(ctx, instanceAlert("node-1", "fpA"), nil)
+			b.Forget(ctx, makeSlug("HighCPU"))
+			b.handleResolved(ctx, resolvedInstance("node-1", "fpA"), nil)
+		}, 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockServer(t, testutil.MockOptions{})
+			cfg := ackConfig()
+			if tc.key != nil {
+				tc.key(t, &cfg)
+			}
+			dl := &recLog{}
+			restart := func() *Bridge {
+				b := newTestBridge(t, m.url, nil, cfg)
+				b.deliveryLog = dl
+				return b
+			}
+
+			tc.run(restart(), restart)
+
+			notifs, _ := m.requests(t, http.MethodPost, "/notifications")
+			var rows []map[string]any
+			for _, n := range notifs {
+				if n["push"] == false {
+					rows = append(rows, n)
+				} else if tc.key != nil && n["metadata"] != nil {
+					t.Errorf("push with an encryption key configured carries metadata: %v", n["metadata"])
+				}
+			}
+			if len(rows) != tc.rows {
+				t.Fatalf("got %d inbox-only rows, want %d: %v", len(rows), tc.rows, notifs)
+			}
+			if tc.rows == 0 {
+				return
+			}
+			row, firing := rows[0], notifs[0]
+			for _, k := range []string{"title", "thread_id", "collapse_id", "source", "level"} {
+				if row[k] != firing[k] {
+					t.Errorf("row %s = %v, want the firing push's %v", k, row[k], firing[k])
+				}
+			}
+			if row["subtitle"] != "Grafana · "+tc.from+":9100" || row["body"] != "Resolved · CPU back to normal on "+tc.from {
+				t.Errorf("row subtitle/body = %v / %v, want %s's resolve", row["subtitle"], row["body"], tc.from)
+			}
+			for _, k := range []string{"acknowledge", "tags", "activity_slug"} {
+				if v, ok := row[k]; ok {
+					t.Errorf("row carries %s %v, which only a push uses", k, v)
+				}
+			}
+			md, _ := row["metadata"].(map[string]any)
+			if md["alertname"] != "HighCPU" || md["instance"] != "node-1:9100" || md["fingerprint"] != "fpA" {
+				t.Errorf("row metadata = %v, want it filed under node-1, the firing push's instance", md)
+			}
+			var logged bool
+			dl.mu.Lock()
+			for _, e := range dl.entries {
+				logged = logged || (e.action == "notified" && e.ok && e.detail == "inbox only")
+			}
+			dl.mu.Unlock()
+			if !logged {
+				t.Errorf("delivery log %+v has no inbox-only entry", dl.entries)
+			}
+		})
+	}
+}
+
+// A guess answers each instance once, by the key the apps file it under, and
+// remembers at most guessAnswerCap of them: every new instance still gets its
+// row past that. A new guess under the slug starts over; no guess, no row.
+func TestAnswerGuess(t *testing.T) {
+	b := &Bridge{guessed: make(map[string]*guess)}
+	if b.answerGuess("s", &pushIdentity{fingerprint: "fp"}) {
+		t.Error("answered under a slug without a guess")
+	}
+	b.markGuessed("s")
+	for i := range guessAnswerCap + 10 {
+		if !b.answerGuess("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
+			t.Fatalf("instance %d not answered", i)
+		}
+	}
+	if n := len(b.guessed["s"].answered); n != guessAnswerCap {
+		t.Errorf("guess keeps %d instances, want %d", n, guessAnswerCap)
+	}
+	byLabel := &pushIdentity{labels: map[string]string{"pod": "fp0"}, fingerprint: "other"}
+	if b.answerGuess("s", byLabel) {
+		t.Error("an instance the apps file under fp0 answered twice")
+	}
+	b.markGuessed("s")
+	if !b.answerGuess("s", byLabel) {
+		t.Error("a new guess still remembers the old one's instances")
 	}
 }
 

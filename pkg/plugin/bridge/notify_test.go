@@ -95,7 +95,9 @@ func newTestBridge(t *testing.T, url string, resolver GrafanaResolver, cfg Confi
 		active:           make(map[string]*alertState),
 		ended:            make(map[string]time.Time),
 		endedSlugs:       make(map[string]time.Time),
-		pushedNoActivity: make(map[string]noActivityPush),
+		pushedNoActivity: make(map[string]firingPush),
+		standing:         make(map[string]firingPush),
+		guessed:          make(map[string]*guess),
 		retracts:         make(chan retractJob, retractQueueCap),
 		webhookSlots:     make(chan struct{}, maxConcurrentWebhooks),
 		webhookQueue:     make(chan struct{}, maxConcurrentWebhooks+webhookQueueCap),
@@ -1262,7 +1264,7 @@ func TestAlsoNotifyCreateFailureOutlastsStaleSweep(t *testing.T) {
 	ctx := context.Background()
 
 	b.handleFiring(ctx, firingAlert(), nil)
-	b.pushedNoActivity["HighCPU"] = noActivityPush{at: time.Now().Add(-2 * time.Hour), as: identityOf(firingAlert())}
+	b.pushedNoActivity["HighCPU"] = firingPush{at: time.Now().Add(-2 * time.Hour), as: identityOf(firingAlert())}
 	b.handleFiring(ctx, firingAlert(), nil) // Grafana's repeat, refused again
 	b.sweepStale(ctx, time.Hour)
 	b.handleFiring(ctx, firingAlert(), nil)

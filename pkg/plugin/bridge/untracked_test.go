@@ -127,10 +127,17 @@ func TestUntrackedResolveActivityGone(t *testing.T) {
 	}
 }
 
-// What an untracked resolve leaves alone: an alert without a Live Activity,
-// an alert name that fires again in the same payload, and an activity this
-// instance ended already (the backstop, End, an earlier resolve).
+// What an untracked resolve leaves alone: an alert name that fires again in
+// the same payload, and an alert this instance ended already (the backstop,
+// End, an earlier resolve). The push an alert ended from the Activities page
+// left standing still gets its resolved row, in the inbox only: End told the
+// user nothing about the alert, but its resolve is no news either.
 func TestUntrackedResolveSkips(t *testing.T) {
+	notifyOnly := func() alert {
+		a := resolvedAlert()
+		a.Labels[LabelActivity] = "false"
+		return a
+	}
 	cases := []struct {
 		name      string
 		before    func(t *testing.T, b *Bridge)
@@ -138,30 +145,44 @@ func TestUntrackedResolveSkips(t *testing.T) {
 		noRetract map[string]bool
 		wantEnded int
 		wantPush  int
+		wantRows  int // inbox-only notifications
 	}{
-		{"alert without a Live Activity", nil, func() alert {
-			a := resolvedAlert()
-			a.Labels[LabelActivity] = "false"
-			return a
-		}(), nil, 0, 0},
 		{"fires again in the same payload", nil, resolvedAlert(),
-			map[string]bool{alertCollapseID("HighCPU"): true}, 0, 0},
+			map[string]bool{alertCollapseID("HighCPU"): true}, 0, 0, 0},
+		{"no Live Activity, fires again in the same payload", nil, notifyOnly(),
+			map[string]bool{alertCollapseID("HighCPU"): true}, 0, 0, 0},
 		{"ended by the alertmanager backstop", func(t *testing.T, b *Bridge) {
 			b.grafanaClient = resolvingResolver{}
 			b.active["HighCPU"] = trackedHighCPU("fp1")
 			b.checkAlertStates(context.Background())
-		}, resolvedAlert(), nil, 1, 1},
+		}, resolvedAlert(), nil, 1, 1, 0},
+		{"no Live Activity, ended by the alertmanager backstop", func(t *testing.T, b *Bridge) {
+			b.grafanaClient = resolvingResolver{}
+			st := trackedHighCPU("fp1")
+			st.notifyOnly = true
+			b.active["HighCPU"] = st
+			b.checkAlertStates(context.Background())
+		}, notifyOnly(), nil, 0, 1, 0},
 		{"ended from the Activities page", func(t *testing.T, b *Bridge) {
 			b.active["HighCPU"] = trackedHighCPU("fp1")
 			b.Forget(context.Background(), makeSlug("HighCPU"))
-		}, resolvedAlert(), nil, 0, 0},
+		}, resolvedAlert(), nil, 0, 0, 1},
 		{"ended by an earlier untracked resolve", func(t *testing.T, b *Bridge) {
 			b.handleResolved(context.Background(), resolvedAlert(), nil)
-		}, resolvedAlert(), nil, 1, 1},
+		}, resolvedAlert(), nil, 1, 1, 0},
+		{"no Live Activity, ended by an earlier untracked resolve", func(t *testing.T, b *Bridge) {
+			b.handleResolved(context.Background(), notifyOnly(), nil)
+		}, notifyOnly(), nil, 0, 1, 0},
 		{"ended by the resolve of a tracked alert", func(t *testing.T, b *Bridge) {
 			b.active["HighCPU"] = trackedHighCPU("fp1")
 			b.handleResolved(context.Background(), resolvedAlert(), nil)
-		}, resolvedAlert(), nil, 1, 1},
+		}, resolvedAlert(), nil, 1, 1, 0},
+		{"no Live Activity, ended by the resolve of a tracked alert", func(t *testing.T, b *Bridge) {
+			st := trackedHighCPU("fp1")
+			st.notifyOnly = true
+			b.active["HighCPU"] = st
+			b.handleResolved(context.Background(), notifyOnly(), nil)
+		}, notifyOnly(), nil, 0, 1, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,8 +200,72 @@ func TestUntrackedResolveSkips(t *testing.T) {
 			if got := len(endedPatches(t, m)); got != tc.wantEnded {
 				t.Errorf("got %d ENDED updates, want %d", got, tc.wantEnded)
 			}
-			if notifs, _ := m.requests(t, http.MethodPost, "/notifications"); len(notifs) != tc.wantPush {
-				t.Errorf("got %d notifications, want %d", len(notifs), tc.wantPush)
+			notifs, _ := m.requests(t, http.MethodPost, "/notifications")
+			var pushes, rows int
+			for _, n := range notifs {
+				if n["push"] == false {
+					rows++
+				} else {
+					pushes++
+				}
+			}
+			if pushes != tc.wantPush || rows != tc.wantRows {
+				t.Errorf("got %d pushes and %d inbox-only rows, want %d and %d", pushes, rows, tc.wantPush, tc.wantRows)
+			}
+		})
+	}
+}
+
+// An alert without a Live Activity that resolves untracked, as after a
+// settings save, still gets its resolved push: no ENDED update, since there
+// is no activity, and none with Retract on resolve, which takes the firing
+// push back instead.
+func TestUntrackedResolveNotifyOnly(t *testing.T) {
+	resolved := resolvedAlert()
+	resolved.Labels[LabelActivity] = "false"
+	cases := []struct {
+		name       string
+		cfg        Config
+		wantPush   bool
+		wantQueued int
+	}{
+		{"push", Config{SeverityLabel: "severity", DefaultSeverity: "warning"}, true, 0},
+		{"push with acknowledge", ackConfig(), true, 0},
+		{"retract on resolve", retractConfig(), false, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockServer(t, testutil.MockOptions{})
+			b := newTestBridge(t, m.url, nil, tc.cfg)
+
+			b.handleResolved(context.Background(), resolved, nil)
+
+			if patches, _ := m.requests(t, http.MethodPatch, "/activities/"+makeSlug("HighCPU")); len(patches) != 0 {
+				t.Errorf("got %d activity updates for an alert without one", len(patches))
+			}
+			notifs, _ := m.requests(t, http.MethodPost, "/notifications")
+			if !tc.wantPush {
+				if len(notifs) != 0 {
+					t.Errorf("got %d notifications, want none", len(notifs))
+				}
+			} else {
+				if len(notifs) != 1 {
+					t.Fatalf("got %d notifications, want the resolved push", len(notifs))
+				}
+				n := notifs[0]
+				if n["body"] != "Resolved · CPU back to normal" || n["push"] != true {
+					t.Errorf("push = %v, want the resolved push", n)
+				}
+				if s, _ := n["activity_slug"].(string); s != "" {
+					t.Errorf("push activity_slug = %q, want none", s)
+				}
+				md, _ := n["metadata"].(map[string]any)
+				if md["alertname"] != "HighCPU" || md["fingerprint"] != "fp1" {
+					t.Errorf("push metadata = %v, want the alert's", md)
+				}
+			}
+			if got := len(b.retracts); got != tc.wantQueued {
+				t.Errorf("%d retracts queued, want %d", got, tc.wantQueued)
 			}
 		})
 	}

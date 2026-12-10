@@ -39,8 +39,23 @@ type pushIdentity struct {
 	fingerprint string
 }
 
-// identityOf is the identity a push about a goes out with.
+// key is what the apps tell the instance by: the first of its instanceLabels
+// that is set, else its fingerprint.
+func (id *pushIdentity) key() string {
+	for _, k := range instanceLabels {
+		if v := id.labels[k]; v != "" {
+			return v
+		}
+	}
+	return id.fingerprint
+}
+
+// identityOf is the identity a push about a goes out with: a.pushedAs when
+// set, else a's own.
 func identityOf(a alert) *pushIdentity {
+	if a.pushedAs != nil {
+		return a.pushedAs
+	}
 	id := &pushIdentity{fingerprint: a.Fingerprint}
 	for _, k := range instanceLabels {
 		if v := a.Labels[k]; v != "" {
@@ -64,7 +79,8 @@ func identityOf(a alert) *pushIdentity {
 // is about the instance that fired first, the resolved one about the instance
 // that resolved last, or about nothing but the name when the backstop ends
 // the alert. Under the firing push's identity the apps take the resolved push
-// for the end of the alert the firing push started.
+// for the end of the alert the firing push started. A firing push carries an
+// earlier one's identity when that one still stands (Bridge.standing).
 func alertMetadata(a alert) map[string]string {
 	labels, fingerprint := a.Labels, a.Fingerprint
 	if id := a.pushedAs; id != nil {
