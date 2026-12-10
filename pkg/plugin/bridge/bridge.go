@@ -1700,18 +1700,27 @@ type SealError struct{ Err error }
 func (e SealError) Error() string { return e.Err.Error() }
 func (e SealError) Unwrap() error { return e.Err }
 
+// RowError is SendTestNotification's push going out while its resolved row
+// did not: the apps count the test as a firing alert until a later test's
+// row goes through or the user deletes it.
+type RowError struct{ Err error }
+
+func (e RowError) Error() string { return e.Err.Error() }
+func (e RowError) Unwrap() error { return e.Err }
+
 // SendTestNotification sends the Connect page's test push and reports
-// whether it went sealed; an error is the push's. The push is the firing push
-// of an alert named testAlertName, as these settings send an alert push, so
-// it shows what one looks like. The apps count an alert push as firing until
-// a resolved one of the same alert and instance follows it, and nothing ever
-// resolves a test, so its resolved row follows at once (resolvedRow): the
-// inbox lists it, no device is pushed, and it counts as a second notification
-// on the account's plan. Every press goes under the same identity, so the
-// newest of them is always that resolved row. Sealed, the push carries no
-// metadata, as a sealed alert push, and gets no row: it would file under no
-// alert. Unlike an alert push, the test never falls back to a content-free
-// send: a key that does not seal fails it with a SealError.
+// whether it went sealed; an error is the push's, or a RowError. The push is
+// the firing push of an alert named testAlertName, as these settings send an
+// alert push, so it shows what one looks like. The apps count an alert push
+// as firing until a resolved one of the same alert and instance follows it,
+// and nothing ever resolves a test, so its resolved row follows at once
+// (resolvedRow): the inbox lists it, no device is pushed, and it counts as a
+// second notification on the account's plan. Every press goes under the same
+// identity, so the newest of them is the resolved row of the last press that
+// got one. Sealed, the push carries no metadata, as a sealed alert push, and
+// gets no row: it would file under no alert. Unlike an alert push, the test
+// never falls back to a content-free send: a key that does not seal fails it
+// with a SealError.
 func (b *Bridge) SendTestNotification(ctx context.Context) (sealed bool, err error) {
 	a := alert{
 		Status:      alertStatusFiring,
@@ -1729,6 +1738,7 @@ func (b *Bridge) SendTestNotification(ctx context.Context) (sealed bool, err err
 	}
 	if err := b.pwClient.SendNotification(ctx, b.resolvedRow(a, testAlertName)); err != nil {
 		slog.Warn("failed to add the test's resolved notification to the inbox, the app counts the test as firing until a later one goes through", "error", err)
+		return false, RowError{err}
 	}
 	return false, nil
 }

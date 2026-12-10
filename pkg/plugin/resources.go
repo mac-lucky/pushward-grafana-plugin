@@ -331,6 +331,13 @@ func (a *App) handleTest(w http.ResponseWriter, r *http.Request) {
 		if sealed {
 			msg = "Encrypted test notification sent with Key ID " + a.settings.E2EKey.KID() + ". Check your iPhone."
 		}
+		// The push went out, so the test passed, but the app counts it as
+		// firing: say so.
+		var rerr bridge.RowError
+		if errors.As(err, &rerr) {
+			err = nil
+			msg = "Test notification sent, but PushWard refused its resolved notification (" + rerr.Error() + "), so the app counts the test as a firing alert until a later test goes through or you delete it."
+		}
 	}
 	// Unlike an alert push, the test does not fall back to a content-free
 	// send: its job is to show what is wrong with the setup.

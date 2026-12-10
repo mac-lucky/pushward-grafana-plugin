@@ -310,6 +310,35 @@ func TestTestNotificationAddsResolvedRow(t *testing.T) {
 	}
 }
 
+// A test whose push goes out while PushWard refuses its resolved row (the
+// push took the plan's last notification, say) still went through, but the
+// app now counts it as firing, and the answer says so.
+func TestTestNotificationRowRefused(t *testing.T) {
+	app, _, sent := newTestAppWith(t, nil, func(body string) string {
+		if strings.Contains(body, `"push":false`) {
+			return "notification_quota_exceeded"
+		}
+		return ""
+	})
+	resp := callResourceBody(t, app, http.MethodPost, "test", []byte(`{"kind":"notification"}`))
+	var got struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(resp.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != http.StatusOK || !got.OK {
+		t.Errorf("test = %d %s, want 200: the push went out", resp.Status, resp.Body)
+	}
+	if !strings.Contains(got.Message, "resolved notification") || !strings.Contains(got.Message, "firing") {
+		t.Errorf("message %q does not say the app counts the test as firing", got.Message)
+	}
+	if n := len(sent()); n != 2 {
+		t.Errorf("got %d notifications, want the push and the refused row", n)
+	}
+}
+
 func TestStatsResource(t *testing.T) {
 	app, _ := newTestApp(t)
 	app.metrics.IncPushesSent()

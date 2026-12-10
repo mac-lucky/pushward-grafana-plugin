@@ -915,13 +915,16 @@ func TestTestNotificationLeavesNoFiringAlert(t *testing.T) {
 			resolve(b)
 			press(t, b)
 		}, 4, 3, false, []string{"/node-1:9100"}},
+		// Sealed pushes carry no metadata, so each one, a test as much as an
+		// alert push, counts once another sender draws the source by alert,
+		// until the user deletes it.
 		{"sealed, pressed around an alert", sealedCfg, func(t *testing.T, b *Bridge, _ func() []map[string]any) {
 			press(t, b)
 			fire(b)
 			press(t, b)
 			resolve(b)
 			press(t, b)
-		}, 5, 0, false, nil},
+		}, 5, 0, false, []string{"unknown-0", "unknown-1", "unknown-2", "unknown-3", "unknown-4"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -955,7 +958,6 @@ func TestTestNotificationLeavesNoFiringAlert(t *testing.T) {
 						t.Errorf("sealed push carries metadata %v", n["metadata"])
 					}
 				}
-				return
 			}
 			if firing := stillFiring(all); strings.Join(firing, ",") != strings.Join(tc.firing, ",") {
 				t.Errorf("the apps count %v as firing, want %v\nnotifications: %v", firing, tc.firing, all)
