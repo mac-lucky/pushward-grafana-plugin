@@ -317,9 +317,9 @@ func (a *App) handleTest(w http.ResponseWriter, r *http.Request) {
 		err = a.sendTestTimeline(ctx)
 		msg = "Test timeline Live Activity sent — check your iPhone."
 	default:
-		// An alert push of a test alert, followed by its resolved row, and
-		// sealed like the alert pushes, so the test also proves the key (see
-		// SendTestNotification).
+		// The firing push of a test alert, sealed like the alert pushes so
+		// the test also proves the key. Unsealed, its resolved row follows;
+		// sealed, it is a single push (see SendTestNotification).
 		var sealed bool
 		sealed, err = a.bridge.SendTestNotification(ctx)
 		var serr bridge.SealError
