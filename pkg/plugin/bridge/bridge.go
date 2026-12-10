@@ -533,7 +533,10 @@ type webhook struct {
 	// out after everything else the webhook sends (but see sendRowsAhead),
 	// so on a slow API they cannot use up its deadline before an alert's
 	// Live Activity calls or its firing or resolved push, which nothing
-	// sends again.
+	// sends again. The order holds within one webhook: a firing push under
+	// a row's key from another webhook handled meanwhile can land first.
+	// Closing that would take pending rows shared between requests, for an
+	// alert instance delivered through two webhooks at once.
 	rows []owedRow
 }
 
