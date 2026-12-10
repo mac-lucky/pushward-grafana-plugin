@@ -218,7 +218,11 @@ type Bridge struct {
 	cfg           Config
 	// started is when this instance of the plugin started: an alert that
 	// fired before may have had its firing push from an earlier one (see
-	// firedBefore).
+	// firedBefore). Grafana builds the instance on its first call after a
+	// restart, so an alert that started in between counts as earlier too.
+	// That costs rows. An earlier time, such as the process start, could
+	// miss a push the instance before sent: after a settings save, or when
+	// Grafana evicts an idle instance, the old one served until then.
 	started time.Time
 
 	mu     sync.Mutex
