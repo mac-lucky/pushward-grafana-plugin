@@ -317,6 +317,9 @@ func (a *App) handleTest(w http.ResponseWriter, r *http.Request) {
 		err = a.sendTestTimeline(ctx)
 		msg = "Test timeline Live Activity sent — check your iPhone."
 	default:
+		// No metadata, unlike an alert push: with an alertname the apps
+		// would count the test as an alert firing until a resolve that never
+		// comes.
 		req := pushward.SendNotificationRequest{
 			Title:    "PushWard test",
 			Subtitle: "Grafana",

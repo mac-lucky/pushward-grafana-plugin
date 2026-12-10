@@ -194,9 +194,10 @@ type Config struct {
 	// push, which goes out only when the retract reaches no device. The paths
 	// that end an alert without a resolved push retract it too.
 	RetractOnResolve bool
-	// E2EKey seals the title, subtitle and body of the AlsoNotify pushes.
-	// E2EKeyError is set instead when a key is configured but unusable: the
-	// pushes then go out without the alert text (see SealNotification).
+	// E2EKey seals the title, subtitle and body of the AlsoNotify pushes,
+	// which then go without their metadata. E2EKeyError is set instead when a
+	// key is configured but unusable: the pushes then go out without the alert
+	// text (see SealNotification).
 	E2EKey      *e2e.Key
 	E2EKeyError string
 }
@@ -442,6 +443,10 @@ type alert struct {
 	StartsAt     string             `json:"startsAt"`
 	Fingerprint  string             `json:"fingerprint"`
 	GeneratorURL string             `json:"generatorURL"`
+	// SilenceURL and ValueString only go into a push's metadata
+	// (alertMetadata).
+	SilenceURL  string `json:"silenceURL"`
+	ValueString string `json:"valueString"`
 }
 
 // ProcessWebhook parses a Grafana alerting webhook payload and processes its
@@ -1325,13 +1330,18 @@ func (b *Bridge) buildContent(a alert, severity string, values map[string]float6
 	return content
 }
 
-// buildAlertNotification builds the optional normal push notification for an
-// alert, mirroring the standalone relay's Grafana notification shape so the two
-// PushWard-Grafana paths look identical on device. level is the configured
-// interruption level (passive/active/critical) and governs both the firing and
-// resolved pushes; an empty level defaults to active so a zero-value Config
-// still alerts. The CollapseID keys per alertname so a firing push is replaced
-// by its resolved push rather than stacking.
+// buildAlertNotification builds the push notification for an alert. What it
+// shares with the PushWard relay's Grafana webhook for a single alert: source,
+// thread id ("grafana"), collapse id, title (the alert name), the subtitle,
+// and the metadata (alertMetadata), from which the apps group an alert's
+// pushes and read its labels, links and values. What it does not: the body is
+// the summary alone, falling back to the alert name, though a resolved body
+// starts with Resolved and the dot separator like the relay's, which is how
+// the apps tell Firing from Resolved; there is no url or image; and level is
+// the configured interruption level (passive/active/critical) for both the
+// firing and resolved pushes, where an empty level defaults to active so a
+// zero-value Config still alerts. The CollapseID keys per alertname so a
+// firing push is replaced by its resolved push rather than stacking.
 func buildAlertNotification(a alert, slug, alertname string, resolved bool, level string) pushward.SendNotificationRequest {
 	if level == "" {
 		level = pushward.LevelActive
@@ -1356,6 +1366,7 @@ func buildAlertNotification(a alert, slug, alertname string, resolved bool, leve
 		// callers pass "" whenever they cannot vouch for the activity still
 		// existing, and losing the link beats losing the notification.
 		ActivitySlug: slug,
+		Metadata:     alertMetadata(a),
 	}
 
 	summary := a.Annotations[annSummary]
@@ -1363,7 +1374,10 @@ func buildAlertNotification(a alert, slug, alertname string, resolved bool, leve
 		if summary != "" {
 			req.Body = text.Truncate("Resolved · "+summary, maxNotifyBodyRunes)
 		} else {
-			req.Body = "Resolved"
+			// Not a bare "Resolved": the apps show a push with an alertname
+			// in its metadata as firing unless its body starts with Resolved
+			// and the dot separator. The relay's resolved body reads the same.
+			req.Body = text.Truncate("Resolved · "+alertname, maxNotifyBodyRunes)
 		}
 	} else {
 		if summary != "" {
@@ -1757,7 +1771,9 @@ func markOnce(m map[string]time.Time, key string) bool {
 }
 
 // SealNotification moves req's title, subtitle and body into an end-to-end
-// envelope under k and reports whether it did. With no key configured
+// envelope under k and reports whether it did. It drops req's metadata too:
+// the envelope leaves it readable, and an alert's (alertMetadata) repeats the
+// name, labels and summary the envelope hides. With no key configured
 // (k nil, keyErr empty) req goes out as it is. A configured key that did not
 // parse (keyErr) or a seal that fails returns an error and leaves req
 // unchanged, so the caller decides what to send in its place.
@@ -1771,18 +1787,21 @@ func SealNotification(k *e2e.Key, keyErr string, req *pushward.SendNotificationR
 	if err := e2e.SealRequest(k, req); err != nil {
 		return false, err
 	}
+	req.Metadata = nil
 	return true, nil
 }
 
 // contentFree replaces the alert text of req, sealed or not, with a fixed
-// notice whose body is body. What stays is the metadata a sealed push carries
-// readable anyway (level, thread and collapse ids, deep link, acknowledge).
+// notice whose body is body, and drops its metadata. What stays is what a
+// sealed push carries readable anyway (level, thread and collapse ids, deep
+// link, acknowledge).
 func contentFree(req *pushward.SendNotificationRequest, resolved bool, body string) {
 	req.Title = contentFreeFiring
 	if resolved {
 		req.Title = contentFreeResolved
 	}
 	req.Subtitle, req.Body, req.URL, req.Encrypted = "", body, "", ""
+	req.Metadata = nil
 }
 
 // ruleUIDFor extracts the Grafana alert-rule UID from an alert's generatorURL,
@@ -2030,7 +2049,7 @@ func (b *Bridge) checkAlertStates(ctx context.Context) {
 			// No activity to end: send the resolved push the missed webhook
 			// would have, with only the alert name to go on.
 			logger := slog.With("alertname", e.state.alertname, "slug", e.state.slug)
-			b.sendResolved(ctx, logger, alert{}, "", e.state.slug, e.state.alertname, true, true)
+			b.sendResolved(ctx, logger, namedAlert(e.state.alertname), "", e.state.slug, e.state.alertname, true, true)
 			continue
 		}
 
@@ -2081,12 +2100,19 @@ func (b *Bridge) endAlertActivity(ctx context.Context, alertname string, state *
 
 	// Also notify on the backstop resolve so a dropped resolved-webhook still
 	// alerts the user. There is no webhook payload here, so the push carries only
-	// the alert name (no instance/summary) - an empty alert yields the plain
-	// "Grafana"/"Resolved" notification. Not retracted when the activity is
-	// still up, as in handleResolved.
+	// the alert name (no instance/summary): subtitle "Grafana", body Resolved
+	// and the alert name. Not retracted when the activity is still up, as in
+	// handleResolved.
 	if b.cfg.AlsoNotify {
-		b.sendResolved(ctx, logger, alert{}, state.slug, state.slug, alertname, false, ended)
+		b.sendResolved(ctx, logger, namedAlert(alertname), state.slug, state.slug, alertname, false, ended)
 	}
+}
+
+// namedAlert is the alert a resolve without a webhook goes on: all the
+// backstop knows of it is its name, which still files its push under the
+// alert in the apps.
+func namedAlert(alertname string) alert {
+	return alert{Status: alertStatusResolved, Labels: map[string]string{"alertname": alertname}}
 }
 
 // record forwards a delivery outcome to the optional DeliveryLogger.

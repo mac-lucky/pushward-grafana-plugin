@@ -271,7 +271,7 @@ func TestBuildAlertNotification(t *testing.T) {
 			name:      "resolved without summary (backstop empty alert)",
 			a:         alert{},
 			alertname: "HighCPU", resolved: true, level: pushward.LevelActive,
-			wantLevel: pushward.LevelActive, wantBody: "Resolved", wantSub: "Grafana",
+			wantLevel: pushward.LevelActive, wantBody: "Resolved · HighCPU", wantSub: "Grafana",
 		},
 		{
 			name:      "anonymous alert critical uses fallback title as body",

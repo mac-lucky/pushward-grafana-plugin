@@ -244,8 +244,11 @@ func TestBackstopResolvesNotifyOnlyAlertWithPush(t *testing.T) {
 	if len(notifs) != 2 {
 		t.Fatalf("got %d notifications, want firing + resolved", len(notifs))
 	}
-	if got, _ := notifs[1]["body"].(string); got != "Resolved" {
-		t.Errorf("resolved body = %q, want Resolved", got)
+	if got, _ := notifs[1]["body"].(string); got != "Resolved · HighCPU" {
+		t.Errorf("resolved body = %q, want Resolved · HighCPU", got)
+	}
+	if got, _ := notifs[1]["metadata"].(map[string]any); len(got) != 1 || got["alertname"] != "HighCPU" {
+		t.Errorf("resolved metadata = %v, want only the alert name the backstop knows", notifs[1]["metadata"])
 	}
 	if n := m.activityCalls(); n != 0 {
 		t.Errorf("got %d /activities calls, want none", n)

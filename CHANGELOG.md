@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Alert pushes now carry the alert's details: its name, severity and instance labels, fingerprint, annotations, start time, silence and rule links, and values, the same set the PushWard relay sends for a Grafana alert. The PushWard app uses them to group Grafana pushes by alert and mark each one Firing or Resolved, instead of putting every alert in one group named after whichever came last, and the notification's detail gets a Silence button when Grafana sends a silence link. Pushes sent before this version have no details, so the app does not group those by alert. A resolved push for an alert without a `summary` annotation now reads "Resolved" followed by the alert name instead of just "Resolved"; without the name the app would mark it Firing. With an end-to-end encryption key set, pushes carry none of these details, since they would give away what the encryption hides, so encrypted alerts are listed as before.
+
 ## 0.19.0
 
 - The Activities page names a code or a queue Live Activity and shows its icon, for ones sent to your account from the API, the CLI or another integration. The plugin itself does not send either. It needs the PushWard app 1.34.0 on iPhone, iPad and Mac, or 1.8.0 on Android, to show a code or a queue; older apps show them as a plain card with its progress.
