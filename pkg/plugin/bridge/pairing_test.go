@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -565,6 +566,34 @@ func TestResolvedRowsGoLast(t *testing.T) {
 	}
 	if firing := stillFiring(notifs); len(firing) != 0 {
 		t.Errorf("the apps count %v as firing after the resolve", firing)
+	}
+}
+
+// Rows are not tried again, so the ones a webhook has no time left for are
+// not sent, and the delivery log gets one entry with their count, not one
+// failure each: it keeps the last 200 entries, and those of a big alert
+// would push out the ones that show why the webhook ran out of time.
+func TestResolvedRowsOutOfTime(t *testing.T) {
+	s := newStubServer(t)
+	b := newTestBridge(t, s.URL, nil, Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"})
+	dl := &recLog{}
+	b.deliveryLog = dl
+	w := new(webhook)
+	for i := range answerCap {
+		w.owe(slog.Default(), resolvedInstance("node-"+strconv.Itoa(i), "fp"+strconv.Itoa(i)), "HighCPU")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	b.sendRows(ctx, w)
+
+	if n := len(s.notifications()); n != 0 {
+		t.Errorf("got %d notifications past the deadline, want none", n)
+	}
+	dl.mu.Lock()
+	defer dl.mu.Unlock()
+	if len(dl.entries) != 1 || dl.entries[0].ok || !strings.HasPrefix(dl.entries[0].detail, strconv.Itoa(answerCap)+" ") {
+		t.Errorf("delivery log = %+v, want one failure that counts the %d rows not sent", dl.entries, answerCap)
 	}
 }
 

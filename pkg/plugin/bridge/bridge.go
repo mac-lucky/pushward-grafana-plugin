@@ -549,9 +549,25 @@ func (w *webhook) owe(logger *slog.Logger, a alert, alertname string) {
 	w.rows = append(w.rows, owedRow{logger: logger, a: a, alertname: alertname})
 }
 
-// sendRows sends the resolved rows w holds, in the order owed.
+// sendRows sends the resolved rows w holds, in the order owed. Once the
+// webhook is out of time the rest are not sent, and since rows are not
+// retried they are lost: they get one delivery log entry with their count,
+// not a failure each that would push other entries out of the log.
 func (b *Bridge) sendRows(ctx context.Context, w *webhook) {
-	for _, r := range w.rows {
+	for i, r := range w.rows {
+		if err := ctx.Err(); err != nil {
+			left := w.rows[i:]
+			name := r.alertname
+			for _, l := range left {
+				if l.alertname != name {
+					name = ""
+				}
+			}
+			slog.Warn("out of time, resolved notifications not added to the inbox", "count", len(left), "error", err)
+			b.recordError()
+			b.record(name, "", "notify", false, strconv.Itoa(len(left))+" inbox-only notifications not sent: "+err.Error())
+			break
+		}
 		b.sendResolvedRow(ctx, r.logger, r.a, r.alertname)
 	}
 	w.rows = nil
