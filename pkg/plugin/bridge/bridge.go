@@ -33,7 +33,10 @@ const (
 	resolvedIcon       = "checkmark.circle.fill"
 
 	activeAlertCap = 500 // max concurrent tracked alerts; new entries are dropped when full
-	guessAnswerCap = 64  // instances a guess remembers answering (see guess)
+	// guessAnswerCap bounds the instances answered under one slug (see
+	// guess), and with them the resolved rows: each is a notification on the
+	// account's quota.
+	guessAnswerCap = 32
 
 	// Live Activity priorities for the severity label's ends, used when
 	// Config.PriorityFromSeverity is on. A warning, an unknown severity and an
@@ -207,14 +210,21 @@ type Config struct {
 // Bridge receives Grafana webhook alert notifications and creates PushWard
 // timeline activities with sparkline history.
 type Bridge struct {
-	pwClient      *pushward.Client
-	retractClient *pushward.Client // no retries, see retractTimeout
+	pwClient *pushward.Client
+	// noRetryClient makes the calls that must not wait out a rate limit: the
+	// retract a resolve waits on (see retractTimeout) and the resolved rows
+	// (sendResolvedRow), which would hold up the alerts after them.
+	noRetryClient *pushward.Client
 	metricsClient MetricsQuerier
 	grafanaClient GrafanaResolver // nil if auto-extract disabled
 	poller        *Poller
 	deliveryLog   DeliveryLogger // nil if history recording disabled
 	metrics       Metrics        // nil if metric counting disabled
 	cfg           Config
+	// started is when this instance of the plugin started: an alert that
+	// fired before may have had its firing push from an earlier one (see
+	// firedBefore).
+	started time.Time
 
 	mu     sync.Mutex
 	active map[string]*alertState
@@ -250,15 +260,20 @@ type Bridge struct {
 	// instance the first one named. At most activeAlertCap; the oldest goes
 	// first.
 	standing map[string]firingPush
-	// guessed holds the slugs whose untracked resolve sent the resolved push
-	// without knowing which instance the firing push named, as after a
-	// restart: it went under the resolving instance's own identity. End on
-	// an activity this instance does not track adds its slug too. The
-	// untracked resolve of each other instance under the slug then adds a
-	// resolved row to the inbox, without a push, under its own
-	// (sendResolvedRow), so the instance the firing push named gets one. A
-	// firing alert tracked under the slug again forgets it. At most
-	// activeAlertCap; the oldest goes first.
+	// guessed holds, per slug, the instances answered with a resolved push or
+	// row of an alert whose firing push may have named an instance this
+	// instance does not know. It is a guess (guess.made) when an untracked
+	// resolve sent the resolved push without knowing which instance the
+	// firing push named, as after a restart: it went under the resolving
+	// instance's own identity. End on an activity this instance does not
+	// track makes one too. The untracked resolve of each other instance under
+	// the slug then adds a resolved row to the inbox, without a push, under
+	// its own (sendResolvedRow), so the instance the firing push named gets
+	// one. An instance that fired before this instance of the plugin started
+	// gets that row whenever it resolves, tracked or not (ownRow, guessRow):
+	// an earlier one may have pushed under it. A firing alert tracked under
+	// the slug again forgets the entry. At most activeAlertCap; the oldest
+	// goes first.
 	guessed  map[string]*guess
 	retracts chan retractJob // see queueRetract
 	// webhookSlots bounds the webhooks processed at once and webhookQueue
@@ -334,12 +349,13 @@ type firingPush struct {
 	as *pushIdentity
 }
 
-// guess is an entry of Bridge.guessed: when it was made, and the instances
-// (pushIdentity.key) answered under the slug since, the one the resolved push
-// went under included. It keeps at most guessAnswerCap of them; past that, a
-// repeated resolve of an instance it could not keep adds a second row.
+// guess is an entry of Bridge.guessed: when it was made, whether it stands
+// for a guess (made), and the instances (pushIdentity.key) answered under the
+// slug since with a resolved push or row. At most guessAnswerCap of them
+// (see answer).
 type guess struct {
 	at       time.Time
+	made     bool
 	answered map[string]struct{}
 }
 
@@ -369,8 +385,9 @@ var ErrBusy = errors.New("webhook queue full")
 // (constructed by the caller with the same metrics querier); NewBridge wraps both its own and
 // p's querier in a RoundingQuerier, so every timeline reading leaves rounded. gr may be nil to
 // disable PromQL auto-extract and the alertmanager backstop; dl and m may be nil.
-// rc makes the retracts a resolve waits on and should not retry (see
-// retractTimeout); the queued ones go through pw, which waits out a 429.
+// rc makes the retracts a resolve waits on and the resolved rows, and should
+// not retry (see Bridge.noRetryClient); the queued retracts go through pw,
+// which waits out a 429.
 func NewBridge(
 	pw *pushward.Client,
 	rc *pushward.Client,
@@ -389,13 +406,14 @@ func NewBridge(
 	}
 	b := &Bridge{
 		pwClient:         pw,
-		retractClient:    rc,
+		noRetryClient:    rc,
 		metricsClient:    mq,
 		grafanaClient:    gr,
 		poller:           p,
 		deliveryLog:      dl,
 		metrics:          m,
 		cfg:              cfg,
+		started:          time.Now(),
 		active:           make(map[string]*alertState),
 		ended:            make(map[string]time.Time),
 		endedSlugs:       make(map[string]time.Time),
@@ -539,25 +557,30 @@ func (b *Bridge) ProcessWebhook(_ context.Context, rawJSON []byte) error {
 		// still be interrupted on shutdown rather than blocking indefinitely.
 		ctx, cancel := context.WithTimeout(context.Background(), webhookTimeout)
 		defer cancel()
-		priorities := b.payloadPriorities(payload.Alerts)
-		// No resolve may retract a collapse id that also fires in this
-		// payload: the retract lands late and would take the firing push.
-		noRetract := make(map[string]bool)
-		for _, a := range payload.Alerts {
-			if a.Status == alertStatusFiring {
-				noRetract[alertCollapseID(a.Labels["alertname"])] = true
-			}
-		}
-		for _, a := range payload.Alerts {
-			switch a.Status {
-			case alertStatusFiring:
-				b.handleFiring(ctx, a, priorities)
-			case alertStatusResolved:
-				b.handleResolved(ctx, a, noRetract)
-			}
-		}
+		b.handleAlerts(ctx, payload.Alerts)
 	}()
 	return nil
+}
+
+// handleAlerts processes the alerts of one webhook, in their order.
+func (b *Bridge) handleAlerts(ctx context.Context, alerts []alert) {
+	priorities := b.payloadPriorities(alerts)
+	// No resolve may retract a collapse id that also fires in this
+	// payload: the retract lands late and would take the firing push.
+	noRetract := make(map[string]bool)
+	for _, a := range alerts {
+		if a.Status == alertStatusFiring {
+			noRetract[alertCollapseID(a.Labels["alertname"])] = true
+		}
+	}
+	for _, a := range alerts {
+		switch a.Status {
+		case alertStatusFiring:
+			b.handleFiring(ctx, a, priorities)
+		case alertStatusResolved:
+			b.handleResolved(ctx, a, noRetract)
+		}
+	}
 }
 
 // payloadPriorities maps the key of each firing alert in one webhook to the
@@ -1037,6 +1060,7 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		// webhook brings them back. The labels tell which kind of push it
 		// was, if one was sent.
 		notifyOnly := !b.wantsActivity(a)
+		rows := b.rowsFor(notifyOnly)
 		// The firing push this resolve answers, when this instance knows it:
 		// one sent when the create failed, or one an end left standing.
 		// Without it, this instance's identity is the best guess.
@@ -1047,26 +1071,37 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		}
 		if noRetract[id] {
 			// The alert name fires in this payload: left alone, and the
-			// firing alert takes the push over.
+			// firing alert takes the push over. This instance still gets
+			// the row it may be owed (ownRow, guessRow).
+			var row bool
 			if known {
 				b.markStanding(mapKey, p.as)
+				row = rows && b.ownRow(slug, a, p.as)
+			} else {
+				row = rows && b.guessRow(slug, a)
 			}
 			b.mu.Unlock()
 			b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
+			if row {
+				b.sendResolvedRow(ctx, logger, a, alertname)
+			}
 			return
 		}
 		delete(b.standing, mapKey)
 		retract := b.retractFor(notifyOnly) && b.endedOnce(id)
 		first := markOnce(b.endedSlugs, slug)
-		a = a.withIdentity(p.as)
-		// unanswered: the push went under a guess, and this instance has no
-		// resolved row since.
-		var unanswered bool
-		if !known {
+		// unanswered: a firing push may name this instance (guessRow), and
+		// it has no resolved push or row since. own: the push or row goes
+		// under the firing push's identity, and this instance is owed a row
+		// under its own (ownRow).
+		var unanswered, own bool
+		if known {
+			own = rows && b.ownRow(slug, a, p.as)
+		} else {
 			if first {
 				b.markGuessed(slug)
 			}
-			unanswered = b.answerGuess(slug, identityOf(a))
+			unanswered = b.guessRow(slug, a)
 		}
 		b.mu.Unlock()
 		b.cancelAck(ctx, logger, alertname, slug, b.ackFor(notifyOnly))
@@ -1077,16 +1112,21 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 		if first && !notifyOnly && b.endUntracked(ctx, logger, a, slug, alertname) {
 			linkSlug = slug
 		}
-		if (!notifyOnly && !b.cfg.AlsoNotify) || b.cfg.RetractOnResolve {
-			return
+		if !rows {
+			return // nothing to answer, or the queued retract takes the push back
 		}
+		answer := a.withIdentity(p.as)
 		switch {
 		case first:
-			b.sendAlertNotification(ctx, logger, a, linkSlug, slug, alertname, true, false)
+			b.sendAlertNotification(ctx, logger, answer, linkSlug, slug, alertname, true, false)
 		case known || unanswered:
-			// Ended already, by End or by the resolve of another instance
-			// after a guess: the user heard of the end, the apps still need
-			// the row.
+			// Ended already, by End or by the resolve of another instance:
+			// the user heard of the end, the apps still need the row, under
+			// the firing push's identity or, with none known, under this
+			// instance's, which a firing push may name.
+			b.sendResolvedRow(ctx, logger, answer, alertname)
+		}
+		if own {
 			b.sendResolvedRow(ctx, logger, a, alertname)
 		}
 		return
@@ -1097,8 +1137,12 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 
 	if len(state.fingerprints) > 0 {
 		remaining := len(state.fingerprints)
+		row := b.rowsFor(state.notifyOnly) && b.ownRow(slug, a, state.pushedAs)
 		b.mu.Unlock()
 		logger.Info("instance resolved, other instances still firing", "remaining", remaining)
+		if row {
+			b.sendResolvedRow(ctx, logger, a, alertname)
+		}
 		return
 	}
 
@@ -1110,6 +1154,9 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 	primary := state.primary
 	notifyOnly := state.notifyOnly
 	pushedAs := state.pushedAs
+	// The resolved push goes under pushedAs; own is a row under this
+	// instance's identity besides.
+	own := b.rowsFor(notifyOnly) && b.ownRow(slug, a, pushedAs)
 	delete(b.active, mapKey)
 	delete(b.pushedNoActivity, mapKey)
 	markOnce(b.endedSlugs, slug)
@@ -1125,6 +1172,9 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 	if notifyOnly {
 		if !quiet {
 			b.sendResolved(ctx, logger, a.withIdentity(pushedAs), "", slug, alertname, true, retract)
+		}
+		if own {
+			b.sendResolvedRow(ctx, logger, a, alertname)
 		}
 		return
 	}
@@ -1180,6 +1230,9 @@ func (b *Bridge) handleResolved(ctx context.Context, a alert, noRetract map[stri
 			linkSlug = ""
 		}
 		b.sendResolved(ctx, logger, a.withIdentity(pushedAs), linkSlug, slug, alertname, false, ended && retract)
+	}
+	if own {
+		b.sendResolvedRow(ctx, logger, a, alertname)
 	}
 }
 
@@ -1536,7 +1589,7 @@ func (b *Bridge) sendResolved(ctx context.Context, logger *slog.Logger, a alert,
 			return
 		}
 		rctx, cancel := context.WithTimeout(ctx, retractTimeout)
-		retracted, _ := b.retractAlert(rctx, b.retractClient, logger, alertname, tag)
+		retracted, _ := b.retractAlert(rctx, b.noRetryClient, logger, alertname, tag)
 		cancel()
 		if retracted || !b.stillEnded(alertname) {
 			return
@@ -1618,14 +1671,15 @@ func (b *Bridge) sendAlertNotification(ctx context.Context, logger *slog.Logger,
 // the apps list it once they sync, and stop counting the instance it names as
 // firing. Not with an encryption key configured: the notification would go
 // without its metadata and file under no alert, and the pushes it answers
-// carried none either.
+// carried none either. Sent once, not retried: a webhook can owe many rows,
+// and one that waited out a rate limit would hold up the alerts after it.
 func (b *Bridge) sendResolvedRow(ctx context.Context, logger *slog.Logger, a alert, alertname string) {
 	if b.cfg.E2EKey != nil || b.cfg.E2EKeyError != "" {
 		return
 	}
 	req := buildAlertNotification(a, "", alertname, true, b.cfg.NotifyLevel)
 	req.Push = pushward.BoolPtr(false)
-	if err := b.pwClient.SendNotification(ctx, req); err != nil {
+	if err := b.noRetryClient.SendNotification(ctx, req); err != nil {
 		logger.Warn("failed to add the resolved notification to the inbox", "error", err)
 		b.recordError()
 		b.record(alertname, "", "notify", false, err.Error())
@@ -1678,6 +1732,14 @@ func (b *Bridge) ackFor(notifyOnly bool) bool {
 // that a retract would take back.
 func (b *Bridge) retractFor(notifyOnly bool) bool {
 	return b.cfg.RetractOnResolve && (notifyOnly || b.cfg.AlsoNotify)
+}
+
+// rowsFor reports whether the resolves of an alert answer its pushes with
+// what the apps file under the alert: its pushes go out (notifyOnly, or
+// AlsoNotify) and name it (no RetractOnResolve, whose retract takes them back
+// instead).
+func (b *Bridge) rowsFor(notifyOnly bool) bool {
+	return (notifyOnly || b.cfg.AlsoNotify) && !b.cfg.RetractOnResolve
 }
 
 // ackRefusal returns why the server refused an acknowledged send, when sending
@@ -1935,25 +1997,76 @@ func (b *Bridge) markGuessed(slug string) {
 	if _, ok := b.guessed[slug]; !ok {
 		makeRoom(b.guessed, func(g *guess) time.Time { return g.at })
 	}
-	b.guessed[slug] = &guess{at: time.Now(), answered: make(map[string]struct{}, 1)}
+	b.guessed[slug] = &guess{at: time.Now(), made: true, answered: make(map[string]struct{}, 1)}
+}
+
+// keepGuess returns the entry of guessed under slug, adding one that is no
+// guess (not made) when there is none. The caller holds b.mu.
+func (b *Bridge) keepGuess(slug string) *guess {
+	g := b.guessed[slug]
+	if g == nil {
+		makeRoom(b.guessed, func(g *guess) time.Time { return g.at })
+		g = &guess{at: time.Now(), answered: make(map[string]struct{}, 1)}
+		b.guessed[slug] = g
+	}
+	return g
 }
 
 // answerGuess reports whether the resolve of the instance id under slug is
 // its first since the guess under slug, and records it. False when no guess
-// was made under slug. The caller holds b.mu.
+// was made under slug, or past its cap (see answer). The caller holds b.mu.
 func (b *Bridge) answerGuess(slug string, id *pushIdentity) bool {
 	g := b.guessed[slug]
-	if g == nil {
+	return g != nil && g.made && g.answer(id.key())
+}
+
+// answer records the instance key as answered and reports whether that is
+// news. Past guessAnswerCap instances it records none and answers false, so
+// the rows of one slug stop there.
+func (g *guess) answer(key string) bool {
+	if _, ok := g.answered[key]; ok || len(g.answered) >= guessAnswerCap {
 		return false
 	}
-	k := id.key()
-	if _, ok := g.answered[k]; ok {
-		return false
-	}
-	if len(g.answered) < guessAnswerCap {
-		g.answered[k] = struct{}{}
-	}
+	g.answered[key] = struct{}{}
 	return true
+}
+
+// firedBefore reports whether a started firing, by its startsAt, before this
+// instance of the plugin did: an earlier one (before a settings save, a
+// Grafana restart or an upgrade) may have sent its firing push under a's
+// identity, which this one cannot know. A start time that does not parse
+// says no.
+func (b *Bridge) firedBefore(a alert) bool {
+	t, err := time.Parse(time.RFC3339Nano, a.StartsAt)
+	return err == nil && t.Before(b.started)
+}
+
+// guessRow reports whether the resolve of a, untracked with no firing push
+// this instance knows of, adds a resolved row under a's own identity, and
+// records it: a guess stands under slug, or a fired before this instance
+// started, and the key of a is not answered yet. The caller holds b.mu.
+func (b *Bridge) guessRow(slug string, a alert) bool {
+	if b.firedBefore(a) {
+		return b.keepGuess(slug).answer(identityOf(a).key())
+	}
+	return b.answerGuess(slug, identityOf(a))
+}
+
+// ownRow reports whether the resolve of a, whose resolved push or row goes
+// under as (the identity of a firing push this instance knows of), owes a
+// resolved row under a's own identity too, and records it: a fired before
+// this instance started, so an earlier instance may have pushed under it,
+// and nothing this instance sent under the slug answered its key yet. The
+// key of as counts as answered. The caller holds b.mu.
+func (b *Bridge) ownRow(slug string, a alert, as *pushIdentity) bool {
+	if !b.firedBefore(a) {
+		return false
+	}
+	g := b.keepGuess(slug)
+	if as != nil {
+		g.answer(as.key())
+	}
+	return g.answer(identityOf(a).key())
 }
 
 // makeRoom deletes the oldest entry of m, by at, once m holds activeAlertCap.
@@ -2248,6 +2361,11 @@ func (b *Bridge) checkAlertStates(ctx context.Context) {
 			markOnce(b.endedSlugs, cur.slug)
 			if b.retractFor(cur.notifyOnly) {
 				b.endedOnce(alertCollapseID(cur.alertname))
+			}
+			if b.rowsFor(cur.notifyOnly) && cur.pushedAs != nil {
+				// The resolved push below answers it: Grafana's late resolve
+				// of that instance owes no row (guessRow).
+				b.keepGuess(cur.slug).answer(cur.pushedAs.key())
 			}
 		} else {
 			stillActive = false

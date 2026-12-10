@@ -78,7 +78,8 @@ func (s *stubServer) find(method, path string) *recordedReq {
 // Grafana resolver is resolver - nil for the tests that never look one up, which
 // is also the shape a Grafana instance without a configured datasource produces.
 // Metrics and the delivery log are nil too (all three are nil-safe); the poller
-// is real but backed by a no-op querier so no metrics are queried.
+// is real but backed by a no-op querier so no metrics are queried. started is
+// left zero: no alert fired before the bridge, as if nothing ran before it.
 func newTestBridge(t *testing.T, url string, resolver GrafanaResolver, cfg Config) *Bridge {
 	t.Helper()
 	pw := pushward.NewClient(url, "hlk_x")
@@ -89,7 +90,7 @@ func newTestBridge(t *testing.T, url string, resolver GrafanaResolver, cfg Confi
 	})
 	return &Bridge{
 		pwClient:         pw,
-		retractClient:    pushward.NewClient(url, "hlk_x", pushward.WithRetryBudget(time.Nanosecond)),
+		noRetryClient:    pushward.NewClient(url, "hlk_x", pushward.WithRetryBudget(time.Nanosecond)),
 		poller:           poller,
 		grafanaClient:    resolver,
 		active:           make(map[string]*alertState),

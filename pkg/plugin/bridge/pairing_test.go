@@ -2,7 +2,9 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -293,6 +295,195 @@ func TestResolvedPushPairsAfterTrackingLost(t *testing.T) {
 	}
 }
 
+// A restart with a contact point grouped by alert name, Grafana's default:
+// every webhook lists all instances of the alert, the resolved ones next to
+// those still firing, so the plugin tracks the alert again and pushes under
+// whichever instance leads, while the firing push from before the restart
+// named another. Each instance that fired before the restart adds a resolved
+// row under its own identity when it resolves, so the apps end up counting
+// nothing as firing. An instance that started after the restart needs none:
+// no push from before can name it.
+func TestResolvedPushPairsAfterRestartInGroupedWebhooks(t *testing.T) {
+	notifyOnly := Config{ActivityMode: ActivityModeLabeled, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	alsoNotify := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	ctx := context.Background()
+	restartAt := time.Now()
+	// Start times as Grafana sends them: before the restart, or after it.
+	old := restartAt.Add(-time.Hour).UTC().Format(time.RFC3339)
+	late := restartAt.Add(time.Minute).UTC().Format(time.RFC3339)
+	firing := func(node, fp, since string) alert {
+		a := instanceAlert(node, fp)
+		a.StartsAt = since
+		return a
+	}
+	resolved := func(node, fp, since string) alert {
+		a := resolvedInstance(node, fp)
+		a.StartsAt = since
+		return a
+	}
+	send := func(b *Bridge, alerts ...alert) { b.handleAlerts(ctx, alerts) }
+
+	cases := []struct {
+		name string
+		cfg  Config
+		// run gets the bridge, started before any alert fired, and restart,
+		// which hands back a new one on the same server started at restartAt.
+		run   func(b *Bridge, restart func() *Bridge)
+		want  int // pushes that alert: the firing ones and the resolved ones
+		quiet int // resolved rows sent to the inbox only
+	}{
+		{"one instance resolves as the other fires, the resolve listed first", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, resolved("node-1", "fpA", old), firing("node-2", "fpB", old))
+			send(b, resolved("node-2", "fpB", old))
+		}, 3, 1},
+		{"one instance resolves as the other fires, the firing one listed first", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, firing("node-2", "fpB", old), resolved("node-1", "fpA", old))
+			send(b, resolved("node-2", "fpB", old))
+		}, 3, 1},
+		{"one instance resolves as the other fires, no Live Activity", notifyOnly, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, resolved("node-1", "fpA", old), firing("node-2", "fpB", old))
+			send(b, resolved("node-2", "fpB", old))
+		}, 3, 1},
+		{"another instance leads after the restart", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old), firing("node-3", "fpC", late))
+			send(b, firing("node-1", "fpA", old), resolved("node-2", "fpB", old), firing("node-3", "fpC", late))
+			send(b, resolved("node-1", "fpA", old), resolved("node-3", "fpC", late))
+		}, 3, 1},
+		{"another instance leads after the restart, no Live Activity", notifyOnly, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old), firing("node-3", "fpC", late))
+			send(b, firing("node-1", "fpA", old), resolved("node-2", "fpB", old), firing("node-3", "fpC", late))
+			send(b, resolved("node-1", "fpA", old), resolved("node-3", "fpC", late))
+		}, 3, 1},
+		{"another instance leads after the restart, the last to resolve fired before it", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-2", "fpB", old), firing("node-3", "fpC", old))
+			b = restart()
+			send(b, firing("node-1", "fpA", late), firing("node-2", "fpB", old), firing("node-3", "fpC", old))
+			send(b, resolved("node-1", "fpA", late), resolved("node-2", "fpB", old), firing("node-3", "fpC", old))
+			send(b, resolved("node-3", "fpC", old))
+		}, 3, 2},
+		{"End after the restart, then the instances resolve", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b.Forget(ctx, makeSlug("HighCPU"))
+			send(b, resolved("node-1", "fpA", old), resolved("node-2", "fpB", old))
+		}, 2, 2},
+		// The check's resolved push answers node-1, so Grafana's late resolve
+		// of node-1 adds no second row.
+		{"the alertmanager check ends the alert after the restart, Grafana resolves later", alsoNotify, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			b.grafanaClient = resolvingResolver{resolve: func() {}}
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b.checkAlertStates(ctx)
+			send(b, resolved("node-1", "fpA", old), resolved("node-2", "fpB", old))
+		}, 3, 1},
+		{"the alertmanager check ends the alert after the restart, no Live Activity", notifyOnly, func(b *Bridge, restart func() *Bridge) {
+			send(b, firing("node-2", "fpB", old))
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b = restart()
+			b.grafanaClient = resolvingResolver{resolve: func() {}}
+			send(b, firing("node-1", "fpA", old), firing("node-2", "fpB", old))
+			b.checkAlertStates(ctx)
+			send(b, resolved("node-1", "fpA", old), resolved("node-2", "fpB", old))
+		}, 3, 1},
+		{"no restart, one instance resolves as the other fires", alsoNotify, func(b *Bridge, _ func() *Bridge) {
+			send(b, firing("node-1", "fpA", late), firing("node-2", "fpB", late))
+			send(b, resolved("node-1", "fpA", late), firing("node-2", "fpB", late))
+			send(b, resolved("node-2", "fpB", late))
+		}, 2, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStubServer(t)
+			b := newTestBridge(t, s.URL, nil, tc.cfg)
+			b.started = restartAt.Add(-2 * time.Hour)
+			restart := func() *Bridge {
+				b := newTestBridge(t, s.URL, nil, tc.cfg)
+				b.started = restartAt
+				return b
+			}
+
+			tc.run(b, restart)
+
+			var notifs []map[string]any
+			var pushed, quiet int
+			for _, r := range s.notifications() {
+				notifs = append(notifs, r.body)
+				if r.body["push"] == false {
+					quiet++
+				} else {
+					pushed++
+				}
+			}
+			if pushed != tc.want || quiet != tc.quiet {
+				t.Errorf("got %d pushes and %d inbox-only rows, want %d and %d: %v", pushed, quiet, tc.want, tc.quiet, notifs)
+			}
+			if firing := stillFiring(notifs); len(firing) != 0 {
+				t.Errorf("the apps count %v as firing after the resolve\nnotifications: %v", firing, notifs)
+			}
+		})
+	}
+}
+
+// After a restart, every instance of a big alert resolving at once adds at
+// most guessAnswerCap notifications, the resolved push included: each one
+// counts against the account's quota. A row the server throttles is not
+// tried again, so it cannot hold up the alerts after it in the webhook.
+func TestResolvedRowsAfterRestartCapped(t *testing.T) {
+	ctx := context.Background()
+	// rows counts the inbox-only requests; the second one is throttled, and
+	// a retry of it would be one more.
+	var rows atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if r.URL.Path == "/notifications" && body["push"] == false && rows.Add(1) == 2 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := Config{AlsoNotify: true, SeverityLabel: "severity", DefaultSeverity: "warning"}
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+
+	var fire, resolve []alert
+	for i := range 100 {
+		node, fp := "pod-"+strconv.Itoa(i), "fp"+strconv.Itoa(i)
+		a := instanceAlert(node, fp)
+		a.StartsAt = old
+		fire = append(fire, a)
+		r := resolvedInstance(node, fp)
+		r.StartsAt = old
+		resolve = append(resolve, r)
+	}
+	newTestBridge(t, srv.URL, nil, cfg).handleAlerts(ctx, fire)
+	b := newTestBridge(t, srv.URL, nil, cfg)
+	b.started = time.Now()
+	b.handleAlerts(ctx, resolve)
+
+	if n := rows.Load(); n != guessAnswerCap-1 {
+		t.Errorf("got %d inbox-only rows, want %d next to the resolved push, the throttled one not tried again", n, guessAnswerCap-1)
+	}
+}
+
 // The resolved row an untracked resolve adds without a push: the resolved
 // notification as the push would be, under the identity it answers, with
 // push false and nothing that only a push uses (acknowledge, deep link). A
@@ -404,29 +595,77 @@ func TestResolvedRowWithoutPush(t *testing.T) {
 }
 
 // A guess answers each instance once, by the key the apps file it under, and
-// remembers at most guessAnswerCap of them: every new instance still gets its
-// row past that. A new guess under the slug starts over; no guess, no row.
+// at most guessAnswerCap of them: past that no instance gets a row, as each
+// one is a notification on the account's quota. A new guess under the slug
+// starts over; no guess, no row, and an entry that is no guess (keepGuess)
+// answers only through ownRow and guessRow.
 func TestAnswerGuess(t *testing.T) {
 	b := &Bridge{guessed: make(map[string]*guess)}
 	if b.answerGuess("s", &pushIdentity{fingerprint: "fp"}) {
 		t.Error("answered under a slug without a guess")
 	}
+	b.keepGuess("s")
+	if b.answerGuess("s", &pushIdentity{fingerprint: "fp"}) {
+		t.Error("answered under a slug whose entry is no guess")
+	}
 	b.markGuessed("s")
-	for i := range guessAnswerCap + 10 {
+	for i := range guessAnswerCap {
 		if !b.answerGuess("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
 			t.Fatalf("instance %d not answered", i)
+		}
+	}
+	for i := guessAnswerCap; i < guessAnswerCap+10; i++ {
+		if b.answerGuess("s", &pushIdentity{fingerprint: "fp" + strconv.Itoa(i)}) {
+			t.Fatalf("instance %d answered past the cap", i)
 		}
 	}
 	if n := len(b.guessed["s"].answered); n != guessAnswerCap {
 		t.Errorf("guess keeps %d instances, want %d", n, guessAnswerCap)
 	}
 	byLabel := &pushIdentity{labels: map[string]string{"pod": "fp0"}, fingerprint: "other"}
+	b.markGuessed("s")
+	b.answerGuess("s", &pushIdentity{fingerprint: "fp0"})
 	if b.answerGuess("s", byLabel) {
 		t.Error("an instance the apps file under fp0 answered twice")
 	}
 	b.markGuessed("s")
 	if !b.answerGuess("s", byLabel) {
 		t.Error("a new guess still remembers the old one's instances")
+	}
+}
+
+// An instance that fired before this instance of the plugin started is owed
+// a row under its own identity once, unless the push or row the resolve sends
+// anyway goes under its key. One that started later, or whose start time
+// does not parse, is owed none.
+func TestOwnRow(t *testing.T) {
+	started := time.Now()
+	b := &Bridge{guessed: make(map[string]*guess), started: started}
+	at := func(node, since string) alert {
+		a := instanceAlert(node, "fp-"+node)
+		a.StartsAt = since
+		return a
+	}
+	old := started.Add(-time.Minute).Format(time.RFC3339Nano)
+	n1 := identityOf(at("node-1", old))
+
+	if b.ownRow("s", at("node-1", old), n1) {
+		t.Error("node-1 owed a row besides the push under its own key")
+	}
+	if !b.ownRow("s", at("node-2", old), n1) {
+		t.Error("node-2, firing since before the start, owed no row")
+	}
+	if b.ownRow("s", at("node-2", old), n1) {
+		t.Error("node-2 owed a second row")
+	}
+	if b.ownRow("s", at("node-3", started.Add(time.Second).Format(time.RFC3339Nano)), n1) {
+		t.Error("node-3, firing since after the start, owed a row")
+	}
+	if b.ownRow("s", at("node-4", "not a time"), n1) {
+		t.Error("node-4, with no start time, owed a row")
+	}
+	if g := b.guessed["s"]; g == nil || g.made {
+		t.Errorf("entry %+v, want one that is no guess", g)
 	}
 }
 
